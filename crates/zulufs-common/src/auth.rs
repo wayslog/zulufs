@@ -576,7 +576,7 @@ pub enum ControlAuthRole {
     /// Cluster coordinator authenticating a per-chain retirement fence (`StorageFenceChainRead`)
     /// using the target's domain-separated [`derive_target_fence_key`].
     CoordinatorFence = 5,
-    /// Domain-separated storage-peer / Meta-to-storage mutation key (`derive_storage_peer_key`),
+    /// Sender-scoped Ed25519 storage-peer or Meta-to-storage command envelope,
     /// explicitly rejected by `MetaServer` control-plane and namespace endpoints.
     StoragePeer = 6,
 }
@@ -1050,8 +1050,12 @@ pub fn default_break_glass_auth_secret() -> Option<[u8; 32]> {
 
 /// Exact fixed byte length of an encoded [`WriteCapToken`] prefix (`8 B inode_id + 4 B chunk_index
 /// + 4 B chain_id + 4 B truncate_seq + 4 B flags + 8 B cap_gen + 8 B shard_cap_epoch
-/// + 8 B paid_byte_limit + 8 B expires_at_ms + 32 B HMAC-SHA256`).
-pub const WRITE_CAP_TOKEN_LEN: usize = 88;
+/// + 8 B paid_byte_limit + 8 B expires_at_ms + 64 B Ed25519 signature`).
+pub const WRITE_CAP_TOKEN_LEN: usize = 120;
+
+/// Encoded byte length of [`seal_storage_peer_payload`] (`1 B role + 8 B sender + 8 B timestamp_ms
+/// + 16 B nonce + 64 B Ed25519 signature`).
+pub const STORAGE_PEER_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 8 + 16 + 64;
 
 /// Capability flag authorizing writes up to the reserved chunk boundary without a finite quota cap
 /// (still bounded by `paid_byte_limit` carrying the reserved watermark at signing time).
@@ -1069,14 +1073,54 @@ pub const DEFAULT_FINITE_WRITE_CAP_TTL_MS: u64 = 15_000;
 /// Default TTL (`60 s`) for unlimited-quota write capabilities.
 pub const DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS: u64 = 60_000;
 
-/// Derives the domain-separated 256-bit key used by `MetaServer` leaders to sign and
-/// `StorageRpcServer` targets to verify [`WriteCapToken`]s without distributing raw `node_secret`.
-pub fn derive_write_cap_key(node_secret: &[u8; 32]) -> [u8; 32] {
-    HmacSha256::compute(node_secret, b"zulufs-write-cap-key-v1\0")
+/// Sender identity authenticated inside a `StoragePeer` Ed25519 envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoragePeerSender {
+    /// Control-plane `MetaServer` leader holding the cluster `node_secret`.
+    Meta,
+    /// Storage target authenticating with its own per-target derived Ed25519 seed.
+    Target(TargetId),
+}
+
+impl StoragePeerSender {
+    #[inline]
+    fn to_wire(self) -> u64 {
+        match self {
+            Self::Meta => 0,
+            Self::Target(id) => u64::from(id.0),
+        }
+    }
+
+    #[inline]
+    fn from_wire(raw: u64) -> Result<Self> {
+        if raw == 0 {
+            return Ok(Self::Meta);
+        }
+        let tid = u32::try_from(raw).map_err(|_| {
+            ZulufsError::PermissionDenied("storage-peer sender target_id out of range".into())
+        })?;
+        Ok(Self::Target(TargetId(tid)))
+    }
+}
+
+/// Derives the 32-byte Ed25519 signing seed kept strictly inside `MetaServer` leaders to sign
+/// [`WriteCapToken`] v4 capabilities.
+pub fn derive_write_cap_signing_seed(node_secret: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(node_secret, b"zulufs-write-cap-ed25519-seed-v1\0")
+}
+
+/// Derives the 32-byte Ed25519 public verifying key distributed to `StorageRpcServer` targets to
+/// verify [`WriteCapToken`] v4 capabilities without giving targets signing authority.
+pub fn derive_write_cap_verifying_key(node_secret: &[u8; 32]) -> [u8; 32] {
+    let mut seed = derive_write_cap_signing_seed(node_secret);
+    let pk = crate::ed25519::ed25519_public_key(&seed);
+    seed.fill(0);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    pk
 }
 
 /// Applies a self-inverse XOR pad derived from `(target_admission_key, mask_nonce)` so
-/// `PlacementGetWriteCapKey` never transmits the raw `write_cap_key` in plaintext on the wire.
+/// `PlacementGetWriteCapKey` never transmits the verifying key in plaintext on the wire.
 pub fn mask_write_cap_key_for_target(
     target_admission_key: &[u8; 32],
     mask_nonce: &[u8; 16],
@@ -1093,16 +1137,44 @@ pub fn mask_write_cap_key_for_target(
     out
 }
 
-/// Derives the domain-separated 256-bit key used to authenticate storage-peer (`CraqForward*`,
-/// `CraqCommitClean`, `CraqSplicePendingDirty`) and Meta-to-storage (`StorageDeleteChunk`,
-/// `StorageTruncateChunk`, `StorageTombstoneRedirected`, `StorageRevokeWriteCap`) RPCs without
-/// distributing raw `node_secret` to storage targets.
-pub fn derive_storage_peer_key(node_secret: &[u8; 32]) -> [u8; 32] {
-    HmacSha256::compute(node_secret, b"zulufs-storage-peer-key-v1\0")
+/// Derives the 32-byte Ed25519 signing seed kept strictly inside `MetaServer` leaders to sign
+/// Meta-to-storage destructive and revocation RPCs (`StorageDeleteChunk`, `StorageTruncateChunk`,
+/// `StorageTombstoneRedirected`, `StorageRevokeWriteCap`).
+pub fn derive_meta_storage_signing_seed(node_secret: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(node_secret, b"zulufs-meta-storage-ed25519-seed-v1\0")
+}
+
+/// Derives the 32-byte Ed25519 public verifying key distributed to `StorageRpcServer` targets to
+/// authenticate Meta-originated `StoragePeer` commands.
+pub fn derive_meta_storage_verifying_key(node_secret: &[u8; 32]) -> [u8; 32] {
+    let mut seed = derive_meta_storage_signing_seed(node_secret);
+    let pk = crate::ed25519::ed25519_public_key(&seed);
+    seed.fill(0);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    pk
+}
+
+/// Derives the 32-byte Ed25519 signing seed owned strictly by a single storage target from its
+/// per-target admission credential (`zulufs-target-v1:<64-hex>`).
+pub fn derive_target_peer_signing_seed(target_admission_key: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(
+        target_admission_key,
+        b"zulufs-target-peer-ed25519-seed-v1\0",
+    )
+}
+
+/// Derives the 32-byte Ed25519 public verifying key for a storage target from its per-target
+/// admission credential.
+pub fn derive_target_peer_verifying_key(target_admission_key: &[u8; 32]) -> [u8; 32] {
+    let mut seed = derive_target_peer_signing_seed(target_admission_key);
+    let pk = crate::ed25519::ed25519_public_key(&seed);
+    seed.fill(0);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    pk
 }
 
 /// Applies a self-inverse XOR pad derived from `(target_admission_key, mask_nonce)` so
-/// `PlacementGetPeerAuthKey` never transmits the raw `storage_peer_key` in plaintext on the wire.
+/// `PlacementGetPeerAuthKey` never transmits Meta's verifying key in plaintext on the wire.
 pub fn mask_storage_peer_key_for_target(
     target_admission_key: &[u8; 32],
     mask_nonce: &[u8; 16],
@@ -1119,9 +1191,239 @@ pub fn mask_storage_peer_key_for_target(
     out
 }
 
+const STORAGE_PEER_SIGN_DOMAIN: &[u8] = b"zulufs-storage-peer-ed25519-v1\0";
+const STORAGE_PEER_SIGN_MSG_LEN: usize = 31 + 1 + 8 + 4 + 2 + 40 + 8 + 16 + 32;
+
 #[allow(clippy::too_many_arguments)]
-fn compute_write_cap_mac(
-    write_cap_key: &[u8; 32],
+fn compute_storage_peer_sign_msg(
+    sender: StoragePeerSender,
+    dest_target_id: TargetId,
+    op_code: u16,
+    header_ctx: RpcAuthHeaderContext,
+    timestamp_ms: u64,
+    nonce: &[u8; 16],
+    inner_payload: &[u8],
+) -> [u8; STORAGE_PEER_SIGN_MSG_LEN] {
+    let digest = sha256(inner_payload);
+    let mut msg = [0u8; STORAGE_PEER_SIGN_MSG_LEN];
+    let mut off = 0usize;
+    msg[off..off + STORAGE_PEER_SIGN_DOMAIN.len()].copy_from_slice(STORAGE_PEER_SIGN_DOMAIN);
+    off += STORAGE_PEER_SIGN_DOMAIN.len();
+    msg[off] = ControlAuthRole::StoragePeer as u8;
+    off += 1;
+    msg[off..off + 8].copy_from_slice(&sender.to_wire().to_le_bytes());
+    off += 8;
+    msg[off..off + 4].copy_from_slice(&dest_target_id.0.to_le_bytes());
+    off += 4;
+    msg[off..off + 2].copy_from_slice(&op_code.to_le_bytes());
+    off += 2;
+    msg[off..off + 4].copy_from_slice(&header_ctx.bound_flags.to_le_bytes());
+    off += 4;
+    msg[off..off + 8].copy_from_slice(&header_ctx.chain_epoch.to_le_bytes());
+    off += 8;
+    msg[off..off + 8].copy_from_slice(&header_ctx.prev_chunk_epoch.to_le_bytes());
+    off += 8;
+    msg[off..off + 8].copy_from_slice(&header_ctx.prev_chunk_seq.to_le_bytes());
+    off += 8;
+    msg[off..off + 4].copy_from_slice(&header_ctx.trailer_len.to_le_bytes());
+    off += 4;
+    msg[off..off + 8].copy_from_slice(&header_ctx.reserved.to_le_bytes());
+    off += 8;
+    msg[off..off + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
+    off += 8;
+    msg[off..off + 16].copy_from_slice(nonce);
+    off += 16;
+    msg[off..off + 32].copy_from_slice(&digest);
+    off += 32;
+    debug_assert_eq!(off, STORAGE_PEER_SIGN_MSG_LEN);
+    msg
+}
+
+/// Prepends a `97 B` sender-scoped, destination-bound Ed25519 `StoragePeer` envelope using an
+/// explicit `nonce`.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_storage_peer_payload_with_nonce(
+    sender: StoragePeerSender,
+    sender_signing_seed: &[u8; 32],
+    dest_target_id: TargetId,
+    op_code: u16,
+    header_ctx: RpcAuthHeaderContext,
+    timestamp_ms: u64,
+    nonce: [u8; 16],
+    inner_payload: &[u8],
+) -> Vec<u8> {
+    assert!(
+        sender != StoragePeerSender::Target(TargetId(0)),
+        "TargetId(0) is reserved for StoragePeerSender::Meta"
+    );
+    let msg = compute_storage_peer_sign_msg(
+        sender,
+        dest_target_id,
+        op_code,
+        header_ctx,
+        timestamp_ms,
+        &nonce,
+        inner_payload,
+    );
+    let sig = crate::ed25519::ed25519_sign(sender_signing_seed, &msg);
+    let mut out = Vec::with_capacity(STORAGE_PEER_AUTH_ENVELOPE_LEN + inner_payload.len());
+    out.push(ControlAuthRole::StoragePeer as u8);
+    out.extend_from_slice(&sender.to_wire().to_le_bytes());
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sig);
+    out.extend_from_slice(inner_payload);
+    out
+}
+
+/// Prepends a `97 B` sender-scoped, destination-bound Ed25519 `StoragePeer` envelope with a fresh
+/// random 128-bit single-use nonce.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_storage_peer_payload(
+    sender: StoragePeerSender,
+    sender_signing_seed: &[u8; 32],
+    dest_target_id: TargetId,
+    op_code: u16,
+    header_ctx: RpcAuthHeaderContext,
+    timestamp_ms: u64,
+    inner_payload: &[u8],
+) -> Vec<u8> {
+    seal_storage_peer_payload_with_nonce(
+        sender,
+        sender_signing_seed,
+        dest_target_id,
+        op_code,
+        header_ctx,
+        timestamp_ms,
+        random_auth_nonce(),
+        inner_payload,
+    )
+}
+
+/// Verifies and strips a `97 B` sender-scoped, destination-bound Ed25519 `StoragePeer` envelope,
+/// returning `(sender, timestamp_ms, nonce, inner_payload)`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_storage_peer_payload<F>(
+    raw: &[u8],
+    op_code: u16,
+    header_ctx: RpcAuthHeaderContext,
+    dest_target_id: TargetId,
+    now_wall_ms: u64,
+    max_skew_ms: u64,
+    resolve_verifying_key: F,
+) -> Result<(StoragePeerSender, u64, [u8; 16], &[u8])>
+where
+    F: FnOnce(StoragePeerSender) -> Result<[u8; 32]>,
+{
+    if raw.len() < STORAGE_PEER_AUTH_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "storage-peer RPC missing valid Ed25519 authentication envelope".into(),
+        ));
+    }
+    if raw[0] != ControlAuthRole::StoragePeer as u8 {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "unexpected storage-peer auth role {}",
+            raw[0]
+        )));
+    }
+    let sender_raw = u64::from_le_bytes(raw[1..9].try_into().expect("8 bytes"));
+    let sender = StoragePeerSender::from_wire(sender_raw)?;
+    let timestamp_ms = u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes"));
+    let nonce: [u8; 16] = raw[17..33].try_into().expect("16 bytes");
+    if nonce == [0u8; 16] {
+        return Err(ZulufsError::PermissionDenied(
+            "storage-peer auth nonce must be non-zero".into(),
+        ));
+    }
+    let sig: [u8; 64] = raw[33..STORAGE_PEER_AUTH_ENVELOPE_LEN]
+        .try_into()
+        .expect("64 bytes");
+    let inner_payload = &raw[STORAGE_PEER_AUTH_ENVELOPE_LEN..];
+
+    let skew = now_wall_ms.abs_diff(timestamp_ms);
+    if skew > max_skew_ms {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "expired or skewed storage-peer auth timestamp (skew {skew} ms > {max_skew_ms} ms)"
+        )));
+    }
+
+    let verifying_key = resolve_verifying_key(sender)?;
+    let msg = compute_storage_peer_sign_msg(
+        sender,
+        dest_target_id,
+        op_code,
+        header_ctx,
+        timestamp_ms,
+        &nonce,
+        inner_payload,
+    );
+    if !crate::ed25519::ed25519_verify(&verifying_key, &msg, &sig) {
+        return Err(ZulufsError::PermissionDenied(
+            "storage-peer Ed25519 signature verification failed".into(),
+        ));
+    }
+    Ok((sender, timestamp_ms, nonce, inner_payload))
+}
+
+mod serde_bytes_64 {
+    use std::fmt;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Bytes64Visitor;
+
+        impl<'de> Visitor<'de> for Bytes64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a 64-byte Ed25519 signature")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = [0u8; 64];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(de::Error::invalid_length(65, &self));
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(Bytes64Visitor)
+    }
+}
+
+const WRITE_CAP_SIGN_DOMAIN: &[u8] = b"zulufs-write-cap-v4\0";
+const WRITE_CAP_SIGN_MSG_LEN: usize = 20 + 56;
+
+#[allow(clippy::too_many_arguments)]
+fn compute_write_cap_signing_bytes(
     inode_id: InodeId,
     chunk_index: u32,
     chain_id: ChainId,
@@ -1131,22 +1433,23 @@ fn compute_write_cap_mac(
     shard_cap_epoch: u64,
     paid_byte_limit: u64,
     expires_at_ms: u64,
-) -> [u8; 32] {
-    let mut mac = HmacSha256::new(write_cap_key);
-    mac.update(b"zulufs-write-cap-v3\0");
-    mac.update(&inode_id.as_raw().to_le_bytes());
-    mac.update(&chunk_index.to_le_bytes());
-    mac.update(&chain_id.0.to_le_bytes());
-    mac.update(&truncate_seq.to_le_bytes());
-    mac.update(&flags.to_le_bytes());
-    mac.update(&cap_gen.to_le_bytes());
-    mac.update(&shard_cap_epoch.to_le_bytes());
-    mac.update(&paid_byte_limit.to_le_bytes());
-    mac.update(&expires_at_ms.to_le_bytes());
-    mac.finalize()
+) -> [u8; WRITE_CAP_SIGN_MSG_LEN] {
+    let mut msg = [0u8; WRITE_CAP_SIGN_MSG_LEN];
+    msg[0..20].copy_from_slice(WRITE_CAP_SIGN_DOMAIN);
+    msg[20..28].copy_from_slice(&inode_id.as_raw().to_le_bytes());
+    msg[28..32].copy_from_slice(&chunk_index.to_le_bytes());
+    msg[32..36].copy_from_slice(&chain_id.0.to_le_bytes());
+    msg[36..40].copy_from_slice(&truncate_seq.to_le_bytes());
+    msg[40..44].copy_from_slice(&flags.to_le_bytes());
+    msg[44..52].copy_from_slice(&cap_gen.to_le_bytes());
+    msg[52..60].copy_from_slice(&shard_cap_epoch.to_le_bytes());
+    msg[60..68].copy_from_slice(&paid_byte_limit.to_le_bytes());
+    msg[68..76].copy_from_slice(&expires_at_ms.to_le_bytes());
+    msg
 }
 
-/// Short-lived HMAC-SHA256 paid-range write capability enforced at the `StorageRpcServer` boundary.
+/// Short-lived Ed25519 paid-range write capability signed by `MetaServer` and verified with the
+/// public verifying key at the `StorageRpcServer` boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCapToken {
     pub inode_id: InodeId,
@@ -1158,14 +1461,16 @@ pub struct WriteCapToken {
     pub shard_cap_epoch: u64,
     pub paid_byte_limit: u64,
     pub expires_at_ms: u64,
-    pub mac: [u8; 32],
+    #[serde(with = "serde_bytes_64")]
+    pub sig: [u8; 64],
 }
 
 impl WriteCapToken {
-    /// Signs a write capability with explicit `flags` and `paid_byte_limit` watermark.
+    /// Signs a write capability with explicit `flags` and `paid_byte_limit` watermark using the
+    /// `MetaServer` Ed25519 signing seed.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_flags(
-        write_cap_key: &[u8; 32],
+        write_cap_signing_seed: &[u8; 32],
         inode_id: InodeId,
         chunk_index: u32,
         chain_id: ChainId,
@@ -1176,8 +1481,7 @@ impl WriteCapToken {
         paid_byte_limit: u64,
         expires_at_ms: u64,
     ) -> Self {
-        let mac = compute_write_cap_mac(
-            write_cap_key,
+        let msg = compute_write_cap_signing_bytes(
             inode_id,
             chunk_index,
             chain_id,
@@ -1188,6 +1492,7 @@ impl WriteCapToken {
             paid_byte_limit,
             expires_at_ms,
         );
+        let sig = crate::ed25519::ed25519_sign(write_cap_signing_seed, &msg);
         Self {
             inode_id,
             chunk_index,
@@ -1198,7 +1503,7 @@ impl WriteCapToken {
             shard_cap_epoch,
             paid_byte_limit,
             expires_at_ms,
-            mac,
+            sig,
         }
     }
 
@@ -1207,7 +1512,7 @@ impl WriteCapToken {
     /// [`WRITE_CAP_FLAG_UNLIMITED`] and `paid_byte_limit = u64::MAX`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
-        write_cap_key: &[u8; 32],
+        write_cap_signing_seed: &[u8; 32],
         inode_id: InodeId,
         chunk_index: u32,
         chain_id: ChainId,
@@ -1222,7 +1527,7 @@ impl WriteCapToken {
             None => (WRITE_CAP_FLAG_UNLIMITED, u64::MAX),
         };
         Self::sign_with_flags(
-            write_cap_key,
+            write_cap_signing_seed,
             inode_id,
             chunk_index,
             chain_id,
@@ -1247,7 +1552,7 @@ impl WriteCapToken {
         (self.flags & WRITE_CAP_FLAG_REDIRECT_HYDRATE) != 0
     }
 
-    /// Encodes this capability into its fixed `88 B` little-endian wire prefix.
+    /// Encodes this capability into its fixed `120 B` little-endian wire prefix.
     pub fn encode_fixed(&self) -> [u8; WRITE_CAP_TOKEN_LEN] {
         let mut out = [0u8; WRITE_CAP_TOKEN_LEN];
         out[0..8].copy_from_slice(&self.inode_id.as_raw().to_le_bytes());
@@ -1259,11 +1564,11 @@ impl WriteCapToken {
         out[32..40].copy_from_slice(&self.shard_cap_epoch.to_le_bytes());
         out[40..48].copy_from_slice(&self.paid_byte_limit.to_le_bytes());
         out[48..56].copy_from_slice(&self.expires_at_ms.to_le_bytes());
-        out[56..88].copy_from_slice(&self.mac);
+        out[56..120].copy_from_slice(&self.sig);
         out
     }
 
-    /// Decodes an `88 B` fixed little-endian [`WriteCapToken`] prefix.
+    /// Decodes a `120 B` fixed little-endian [`WriteCapToken`] prefix.
     pub fn decode_fixed(raw: &[u8]) -> Result<Self> {
         if raw.len() < WRITE_CAP_TOKEN_LEN {
             return Err(ZulufsError::PermissionDenied(
@@ -1279,7 +1584,7 @@ impl WriteCapToken {
         let shard_cap_epoch = u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes"));
         let paid_byte_limit = u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes"));
         let expires_at_ms = u64::from_le_bytes(raw[48..56].try_into().expect("8 bytes"));
-        let mac: [u8; 32] = raw[56..88].try_into().expect("32 bytes");
+        let sig: [u8; 64] = raw[56..120].try_into().expect("64 bytes");
         Ok(Self {
             inode_id: InodeId::from_raw(inode_raw),
             chunk_index,
@@ -1290,17 +1595,18 @@ impl WriteCapToken {
             shard_cap_epoch,
             paid_byte_limit,
             expires_at_ms,
-            mac,
+            sig,
         })
     }
 
-    /// Verifies flags, HMAC-SHA256 tag, `(inode_id, chunk_index, chain_id)` binding,
-    /// `WRITE_CAP_FLAG_REDIRECT_HYDRATE` separation, optional `truncate_seq`, revocation floors
-    /// (`min_cap_gen`, `min_shard_cap_epoch`), expiry, and `write_end <= paid_byte_limit`.
+    /// Verifies flags, Ed25519 signature against `write_cap_verifying_key`,
+    /// `(inode_id, chunk_index, chain_id)` binding, `WRITE_CAP_FLAG_REDIRECT_HYDRATE` separation,
+    /// optional `truncate_seq`, revocation floors (`min_cap_gen`, `min_shard_cap_epoch`), expiry,
+    /// and `write_end <= paid_byte_limit`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
-        write_cap_key: &[u8; 32],
+        write_cap_verifying_key: &[u8; 32],
         expected_chunk: ChunkId,
         expected_chain: ChainId,
         expect_redirect_hydrate: bool,
@@ -1315,8 +1621,7 @@ impl WriteCapToken {
                 "invalid write capability flags".into(),
             ));
         }
-        let expected_mac = compute_write_cap_mac(
-            write_cap_key,
+        let msg = compute_write_cap_signing_bytes(
             self.inode_id,
             self.chunk_index,
             self.chain_id,
@@ -1327,9 +1632,9 @@ impl WriteCapToken {
             self.paid_byte_limit,
             self.expires_at_ms,
         );
-        if !ct_eq_32(&self.mac, &expected_mac) {
+        if !crate::ed25519::ed25519_verify(write_cap_verifying_key, &msg, &self.sig) {
             return Err(ZulufsError::PermissionDenied(
-                "invalid write capability MAC".into(),
+                "invalid write capability signature".into(),
             ));
         }
         if self.inode_id != expected_chunk.inode_id {
@@ -1410,7 +1715,7 @@ impl WriteCapToken {
     }
 }
 
-/// Prepends a fixed `88 B` [`WriteCapToken`] prefix ahead of `inner_payload`.
+/// Prepends a fixed `120 B` [`WriteCapToken`] prefix ahead of `inner_payload`.
 pub fn prepend_write_cap(cap: &WriteCapToken, inner_payload: &[u8]) -> Vec<u8> {
     let encoded = cap.encode_fixed();
     let mut out = Vec::with_capacity(WRITE_CAP_TOKEN_LEN + inner_payload.len());
@@ -1419,7 +1724,7 @@ pub fn prepend_write_cap(cap: &WriteCapToken, inner_payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes and strips the leading `88 B` [`WriteCapToken`] prefix from `raw`.
+/// Decodes and strips the leading `120 B` [`WriteCapToken`] prefix from `raw`.
 pub fn split_write_cap(raw: &[u8]) -> Result<(WriteCapToken, &[u8])> {
     let cap = WriteCapToken::decode_fixed(raw)?;
     Ok((cap, &raw[WRITE_CAP_TOKEN_LEN..]))
@@ -1433,9 +1738,14 @@ mod tests {
     #[test]
     fn write_cap_token_sign_verify_and_tamper_checks() {
         let node_secret = [0x42u8; 32];
-        let cap_key = derive_write_cap_key(&node_secret);
-        let peer_key = derive_storage_peer_key(&node_secret);
-        assert_ne!(cap_key, peer_key);
+        let cap_seed = derive_write_cap_signing_seed(&node_secret);
+        let cap_vk = derive_write_cap_verifying_key(&node_secret);
+        let meta_seed = derive_meta_storage_signing_seed(&node_secret);
+        let meta_vk = derive_meta_storage_verifying_key(&node_secret);
+        assert_ne!(cap_seed, meta_seed);
+        assert_ne!(cap_vk, meta_vk);
+        assert_ne!(cap_vk, cap_seed);
+        assert_ne!(meta_vk, meta_seed);
         let ino = InodeId::new(HomeShardId(0), 1234).expect("valid inode");
         let other_ino = InodeId::new(HomeShardId(0), 5678).expect("valid inode");
         let chunk0 = ChunkId::new(ino, 0);
@@ -1446,7 +1756,7 @@ mod tests {
         let now = 1_000_000u64;
         let exp = now + DEFAULT_FINITE_WRITE_CAP_TTL_MS;
 
-        let cap = WriteCapToken::sign(&cap_key, ino, 0, chain1, 7, 3, 5, Some(96 * 1024), exp);
+        let cap = WriteCapToken::sign(&cap_seed, ino, 0, chain1, 7, 3, 5, Some(96 * 1024), exp);
         assert!(!cap.is_unlimited());
         assert!(!cap.is_redirect_hydrate());
         assert_eq!(cap.chunk_index, 0);
@@ -1460,17 +1770,26 @@ mod tests {
         assert!(!cap.covers(chunk0, Some(chain1), 7, 96 * 1024 + 1, now, 3_000));
         assert!(!cap.covers(chunk0, Some(chain1), 7, 4_096, exp - 2_000, 3_000));
 
+        // Verify serde round-trip (both compact binary and JSON seq visitor).
+        let compact = crate::codec::encode_compact(&cap).expect("encode compact");
+        let compact_rt: WriteCapToken =
+            crate::codec::decode_compact(&compact).expect("decode compact");
+        assert_eq!(compact_rt, cap);
+        let json = serde_json::to_string(&cap).expect("encode json");
+        let json_rt: WriteCapToken = serde_json::from_str(&json).expect("decode json");
+        assert_eq!(json_rt, cap);
+
         let framed = prepend_write_cap(&cap, b"payload");
         assert_eq!(framed.len(), WRITE_CAP_TOKEN_LEN + 7);
         let (decoded, rest) = split_write_cap(&framed).expect("split ok");
         assert_eq!(decoded, cap);
         assert_eq!(rest, b"payload");
 
-        // Valid boundary and smaller write succeed (including optional truncate_seq = None).
+        // Valid boundary and smaller write succeed using ONLY the public verifying key.
         assert!(
             decoded
                 .verify(
-                    &cap_key,
+                    &cap_vk,
                     chunk0,
                     chain1,
                     false,
@@ -1484,33 +1803,41 @@ mod tests {
         );
         assert!(
             decoded
-                .verify(&cap_key, chunk0, chain1, false, Some(7), 0, 0, 4_096, exp)
+                .verify(&cap_vk, chunk0, chain1, false, Some(7), 0, 0, 4_096, exp)
                 .is_ok()
         );
         assert!(
             decoded
-                .verify(&cap_key, chunk0, chain1, false, None, 3, 5, 0, now)
+                .verify(&cap_vk, chunk0, chain1, false, None, 3, 5, 0, now)
                 .is_ok()
         );
 
+        // Possession of the verifying key cannot forge a valid token for `cap_vk`.
+        let forged_with_vk =
+            WriteCapToken::sign(&cap_vk, ino, 0, chain1, 7, 3, 5, Some(96 * 1024), exp);
+        assert!(matches!(
+            forged_with_vk.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("invalid write capability signature")
+        ));
+
         // chunk_index, chain_id, and redirect-hydrate flag mismatches return PermissionDenied.
         assert!(matches!(
-            decoded.verify(&cap_key, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
+            decoded.verify(&cap_vk, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chunk_index mismatch")
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            decoded.verify(&cap_vk, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
+            decoded.verify(&cap_vk, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
         ));
 
         // Range exceed returns QuotaExceeded.
         assert!(matches!(
             decoded.verify(
-                &cap_key,
+                &cap_vk,
                 chunk0,
                 chain1,
                 false,
@@ -1525,48 +1852,54 @@ mod tests {
 
         // Revoked cap_gen or shard_cap_epoch -> PermissionDenied.
         assert!(matches!(
-            decoded.verify(&cap_key, chunk0, chain1, false, Some(7), 4, 5, 4_096, now),
+            decoded.verify(&cap_vk, chunk0, chain1, false, Some(7), 4, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("revoked for inode")
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 6, 4_096, now),
+            decoded.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 6, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("shard quota epoch")
         ));
 
-        // Tampered limit, chain_id, chunk_index, cap_gen, shard_cap_epoch, wrong inode, wrong truncate_seq, expiry, flags.
+        // Tampered limit, chain_id, chunk_index, cap_gen, shard_cap_epoch, wrong inode, wrong truncate_seq, expiry, flags, sig.
         let mut bad_limit = decoded;
         bad_limit.paid_byte_limit = 64 * 1024 * 1024;
         assert!(matches!(
-            bad_limit.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            bad_limit.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_chain = decoded;
         bad_chain.chain_id = chain2;
         assert!(matches!(
-            bad_chain.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            bad_chain.verify(&cap_vk, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_chunk = decoded;
         bad_chunk.chunk_index = 1;
         assert!(matches!(
-            bad_chunk.verify(&cap_key, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
+            bad_chunk.verify(&cap_vk, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_gen = decoded;
         bad_gen.cap_gen = 99;
         assert!(matches!(
-            bad_gen.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            bad_gen.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_epoch = decoded;
         bad_epoch.shard_cap_epoch = 99;
         assert!(matches!(
-            bad_epoch.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            bad_epoch.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
+        ));
+        let mut bad_sig = decoded;
+        bad_sig.sig[0] ^= 0x01;
+        assert!(matches!(
+            bad_sig.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("invalid write capability signature")
         ));
         assert!(matches!(
             decoded.verify(
-                &cap_key,
+                &cap_vk,
                 other_chunk,
                 chain1,
                 false,
@@ -1579,12 +1912,12 @@ mod tests {
             Err(ZulufsError::PermissionDenied(_))
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, chunk0, chain1, false, Some(8), 3, 5, 4_096, now),
+            decoded.verify(&cap_vk, chunk0, chain1, false, Some(8), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         assert!(matches!(
             decoded.verify(
-                &cap_key,
+                &cap_vk,
                 chunk0,
                 chain1,
                 false,
@@ -1599,13 +1932,13 @@ mod tests {
         let mut bad_flags = decoded;
         bad_flags.flags = 1 << 3;
         assert!(matches!(
-            bad_flags.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            bad_flags.verify(&cap_vk, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
 
         // Redirect-hydrate token is excluded from normal write cache and rejected on normal writes.
         let rcap = WriteCapToken::sign_with_flags(
-            &cap_key,
+            &cap_seed,
             ino,
             0,
             chain2,
@@ -1619,36 +1952,26 @@ mod tests {
         assert!(rcap.is_redirect_hydrate());
         assert!(!rcap.covers(chunk0, Some(chain2), 7, 4_096, now, 3_000));
         assert!(
-            rcap.verify(
-                &cap_key,
-                chunk0,
-                chain2,
-                true,
-                Some(7),
-                3,
-                5,
-                96 * 1024,
-                now
-            )
-            .is_ok()
+            rcap.verify(&cap_vk, chunk0, chain2, true, Some(7), 3, 5, 96 * 1024, now)
+                .is_ok()
         );
         assert!(matches!(
-            rcap.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            rcap.verify(&cap_vk, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
         ));
         assert!(matches!(
-            rcap.verify(&cap_key, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
+            rcap.verify(&cap_vk, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
         ));
 
         // ChainId(0) placeholder token is never accepted by covers().
         let zero_chain_cap =
-            WriteCapToken::sign(&cap_key, ino, 0, ChainId(0), 7, 3, 5, Some(96 * 1024), exp);
+            WriteCapToken::sign(&cap_seed, ino, 0, ChainId(0), 7, 3, 5, Some(96 * 1024), exp);
         assert!(!zero_chain_cap.covers(chunk0, None, 7, 4_096, now, 3_000));
 
         // Unlimited capability with finite reserved watermark rejects writes above watermark.
         let unlim_bounded = WriteCapToken::sign_with_flags(
-            &cap_key,
+            &cap_seed,
             ino,
             0,
             chain1,
@@ -1665,7 +1988,7 @@ mod tests {
         assert!(
             unlim_bounded
                 .verify(
-                    &cap_key,
+                    &cap_vk,
                     chunk0,
                     chain1,
                     false,
@@ -1679,7 +2002,7 @@ mod tests {
         );
         assert!(matches!(
             unlim_bounded.verify(
-                &cap_key,
+                &cap_vk,
                 chunk0,
                 chain1,
                 false,
@@ -1693,12 +2016,12 @@ mod tests {
         ));
 
         // Plain unlimited capability (`None`) allows arbitrary write_end.
-        let unlim = WriteCapToken::sign(&cap_key, ino, 0, chain1, 7, 2, 4, None, exp);
+        let unlim = WriteCapToken::sign(&cap_seed, ino, 0, chain1, 7, 2, 4, None, exp);
         assert!(unlim.is_unlimited());
         assert!(
             unlim
                 .verify(
-                    &cap_key,
+                    &cap_vk,
                     chunk0,
                     chain1,
                     false,
@@ -1722,31 +2045,142 @@ mod tests {
         );
         let nonce_a = [0x11u8; 16];
         let nonce_b = [0x22u8; 16];
-        let masked = mask_write_cap_key_for_target(&target_key, &nonce_a, &cap_key);
-        assert_ne!(masked, cap_key);
+        let masked = mask_write_cap_key_for_target(&target_key, &nonce_a, &cap_vk);
+        assert_ne!(masked, cap_vk);
         assert_eq!(
             mask_write_cap_key_for_target(&target_key, &nonce_a, &masked),
-            cap_key
+            cap_vk
         );
         assert_ne!(
             mask_write_cap_key_for_target(&target_key, &nonce_b, &masked),
-            cap_key
+            cap_vk
         );
-        let peer_masked = mask_storage_peer_key_for_target(&target_key, &nonce_a, &peer_key);
-        assert_ne!(peer_masked, peer_key);
+        let peer_masked = mask_storage_peer_key_for_target(&target_key, &nonce_a, &meta_vk);
+        assert_ne!(peer_masked, meta_vk);
         assert_eq!(
             mask_storage_peer_key_for_target(&target_key, &nonce_a, &peer_masked),
-            peer_key
+            meta_vk
         );
         assert_ne!(
             mask_storage_peer_key_for_target(&target_key, &nonce_b, &peer_masked),
-            peer_key
+            meta_vk
         );
         assert_ne!(
-            mask_write_cap_key_for_target(&target_key, &nonce_a, &peer_key),
+            mask_write_cap_key_for_target(&target_key, &nonce_a, &meta_vk),
             peer_masked
         );
-        assert_ne!(cap_key, target_key);
-        assert_ne!(peer_key, target_key);
+        assert_ne!(cap_vk, target_key);
+        assert_ne!(meta_vk, target_key);
+    }
+
+    #[test]
+    fn storage_peer_ed25519_sender_and_dest_binding_checks() {
+        let node_secret = [0x55u8; 32];
+        let meta_seed = derive_meta_storage_signing_seed(&node_secret);
+        let meta_vk = derive_meta_storage_verifying_key(&node_secret);
+        let t1_key = derive_target_node_key(
+            &node_secret,
+            TargetId(1),
+            HostId(1),
+            RackId(1),
+            "127.0.0.1:9001",
+        );
+        let t2_key = derive_target_node_key(
+            &node_secret,
+            TargetId(2),
+            HostId(1),
+            RackId(1),
+            "127.0.0.1:9002",
+        );
+        let t1_seed = derive_target_peer_signing_seed(&t1_key);
+        let t1_vk = derive_target_peer_verifying_key(&t1_key);
+        let t2_vk = derive_target_peer_verifying_key(&t2_key);
+        let ctx = RpcAuthHeaderContext {
+            bound_flags: 1,
+            chain_epoch: 2,
+            prev_chunk_epoch: 3,
+            prev_chunk_seq: 4,
+            trailer_len: 0,
+            reserved: 0,
+        };
+        let now = 2_000_000u64;
+        let sealed = seal_storage_peer_payload(
+            StoragePeerSender::Target(TargetId(1)),
+            &t1_seed,
+            TargetId(2),
+            0x0510,
+            ctx,
+            now,
+            b"chunk-body",
+        );
+        assert_eq!(sealed.len(), STORAGE_PEER_AUTH_ENVELOPE_LEN + 10);
+        let resolve = |s| match s {
+            StoragePeerSender::Meta => Ok(meta_vk),
+            StoragePeerSender::Target(TargetId(1)) => Ok(t1_vk),
+            StoragePeerSender::Target(TargetId(2)) => Ok(t2_vk),
+            _ => Err(ZulufsError::PermissionDenied("unknown sender".into())),
+        };
+        let (sender, ts, nonce, inner) =
+            open_storage_peer_payload(&sealed, 0x0510, ctx, TargetId(2), now, 30_000, resolve)
+                .expect("valid peer envelope");
+        assert_eq!(sender, StoragePeerSender::Target(TargetId(1)));
+        assert_eq!(ts, now);
+        assert_ne!(nonce, [0u8; 16]);
+        assert_eq!(inner, b"chunk-body");
+
+        // Replaying to another destination target fails.
+        assert!(
+            open_storage_peer_payload(&sealed, 0x0510, ctx, TargetId(3), now, 30_000, resolve)
+                .is_err()
+        );
+        // Spoofing sender field to Meta or Target(2) fails.
+        let mut spoof_meta = sealed.clone();
+        spoof_meta[1..9].copy_from_slice(&0u64.to_le_bytes());
+        assert!(
+            open_storage_peer_payload(&spoof_meta, 0x0510, ctx, TargetId(2), now, 30_000, resolve)
+                .is_err()
+        );
+        let mut spoof_t2 = sealed.clone();
+        spoof_t2[1..9].copy_from_slice(&2u64.to_le_bytes());
+        assert!(
+            open_storage_peer_payload(&spoof_t2, 0x0510, ctx, TargetId(2), now, 30_000, resolve)
+                .is_err()
+        );
+        // Target signing a Meta claim cannot pass Meta verification.
+        let forged_meta = seal_storage_peer_payload(
+            StoragePeerSender::Meta,
+            &t1_seed,
+            TargetId(2),
+            0x0532,
+            ctx,
+            now,
+            b"revoke",
+        );
+        assert!(
+            open_storage_peer_payload(&forged_meta, 0x0532, ctx, TargetId(2), now, 30_000, resolve)
+                .is_err()
+        );
+        // Legitimate Meta envelope succeeds.
+        let meta_env = seal_storage_peer_payload(
+            StoragePeerSender::Meta,
+            &meta_seed,
+            TargetId(2),
+            0x0532,
+            ctx,
+            now,
+            b"revoke",
+        );
+        let (ms, _, _, mp) =
+            open_storage_peer_payload(&meta_env, 0x0532, ctx, TargetId(2), now, 30_000, resolve)
+                .expect("valid meta envelope");
+        assert_eq!(ms, StoragePeerSender::Meta);
+        assert_eq!(mp, b"revoke");
+        // Out-of-range sender id (> u32::MAX) is rejected.
+        let mut bad_sender = sealed;
+        bad_sender[1..9].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+        assert!(
+            open_storage_peer_payload(&bad_sender, 0x0510, ctx, TargetId(2), now, 30_000, resolve)
+                .is_err()
+        );
     }
 }

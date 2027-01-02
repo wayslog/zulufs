@@ -31,15 +31,17 @@ use zulufs_common::{
     RdmaVerifyPeerResp, RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp,
     ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RmaWindowDesc, RpcOpCode,
     StorageChunkRecord, StorageDeleteChunkReq, StorageFenceChainReadReq, StorageFenceChainReadResp,
-    StorageListChunksResp, StorageReadChunkReq, StorageReadChunkResp, StorageRevokeWriteCapReq,
-    StorageRevokeWriteCapResp, StorageTombstoneRedirectedReq, StorageTriggerScrubReq,
-    StorageTriggerScrubResp, StorageTruncateChunkReq, StorageWriteChunkReq, TINY_KV_MAX_BYTES,
-    TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetLeaseAnchor, VerifyRetirementFenceReq,
-    VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_HAS_WRITE_CAP,
-    WRITE_CAP_TOKEN_LEN, WireFrameHeader, WriteCapToken, ZulufsError, current_wall_ms,
-    default_admin_auth_secret, default_break_glass_auth_secret, default_node_auth_secret,
-    derive_target_fence_key_from_admission_key, derive_target_node_key, derive_target_scrub_key,
-    mask_storage_peer_key_for_target, mask_write_cap_key_for_target, random_auth_nonce,
+    StorageListChunksResp, StoragePeerSender, StorageReadChunkReq, StorageReadChunkResp,
+    StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, StorageTombstoneRedirectedReq,
+    StorageTriggerScrubReq, StorageTriggerScrubResp, StorageTruncateChunkReq, StorageWriteChunkReq,
+    TINY_KV_MAX_BYTES, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetLeaseAnchor,
+    VerifyRetirementFenceReq, VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    WIRE_FLAG_HAS_WRITE_CAP, WRITE_CAP_TOKEN_LEN, WireFrameHeader, WriteCapToken, ZulufsError,
+    current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
+    default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
+    derive_target_peer_signing_seed, derive_target_scrub_key, mask_storage_peer_key_for_target,
+    mask_write_cap_key_for_target, open_storage_peer_payload, random_auth_nonce,
+    seal_storage_peer_payload,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -527,8 +529,12 @@ pub struct StorageRpcServer<K: KvEngine> {
     /// Fail-closed enforcement toggle (`true` whenever `meta_endpoints` is non-empty unless a
     /// legacy MetaServer explicitly reports unknown/unsupported op-code).
     require_write_cap: AtomicBool,
-    /// Derived storage-peer / Meta-to-storage authentication key fetched via `PlacementGetPeerAuthKey`.
-    storage_peer_key: RwLock<Option<[u8; 32]>>,
+    /// Derived Ed25519 Meta verifying key fetched via `PlacementGetPeerAuthKey`.
+    meta_storage_verifying_key: RwLock<Option<[u8; 32]>>,
+    /// Per-target Ed25519 verifying keys fetched via `PlacementGetPeerAuthKey`.
+    peer_verifying_keys: RwLock<HashMap<TargetId, [u8; 32]>>,
+    /// Rate-limits reactive `fetch_peer_auth_key_once` refreshes on missing/mismatched peer keys.
+    last_peer_key_refresh: Mutex<Option<Instant>>,
     /// Fail-closed storage-peer auth toggle (`true` whenever `meta_endpoints` is non-empty unless a
     /// legacy MetaServer explicitly reports unknown/unsupported op-code).
     require_peer_auth: AtomicBool,
@@ -825,7 +831,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             scrub_lock: tokio::sync::Mutex::new(()),
             write_cap_key: RwLock::new(None),
             require_write_cap: AtomicBool::new(!config.meta_endpoints.is_empty()),
-            storage_peer_key: RwLock::new(None),
+            meta_storage_verifying_key: RwLock::new(None),
+            peer_verifying_keys: RwLock::new(HashMap::new()),
+            last_peer_key_refresh: Mutex::new(None),
             require_peer_auth: AtomicBool::new(!config.meta_endpoints.is_empty()),
             revoked_inode_caps: RwLock::new(persisted_inode_caps),
             min_shard_cap_epochs: RwLock::new(persisted_shard_epochs),
@@ -1517,38 +1525,69 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     /// Directly configures write-capability enforcement in standalone unit tests.
-    pub fn set_write_cap_key_for_test(&self, key: Option<[u8; 32]>, require: bool) {
-        *self.write_cap_key.write() = key;
+    pub fn set_write_cap_key_for_test(&self, verifying_key: Option<[u8; 32]>, require: bool) {
+        *self.write_cap_key.write() = verifying_key;
         self.require_write_cap.store(require, Ordering::Release);
     }
 
-    /// Directly configures storage-peer auth enforcement in standalone unit tests.
-    pub fn set_storage_peer_key_for_test(&self, key: Option<[u8; 32]>, require: bool) {
-        *self.storage_peer_key.write() = key;
+    /// Directly configures the Meta Ed25519 verifying key and peer-auth enforcement in standalone tests.
+    pub fn set_storage_peer_key_for_test(
+        &self,
+        meta_verifying_key: Option<[u8; 32]>,
+        require: bool,
+    ) {
+        *self.meta_storage_verifying_key.write() = meta_verifying_key;
         self.require_peer_auth.store(require, Ordering::Release);
     }
 
-    pub(crate) fn storage_peer_key(&self) -> Option<[u8; 32]> {
-        *self.storage_peer_key.read()
+    /// Directly configures peer target Ed25519 verifying keys in standalone tests.
+    pub fn set_peer_verifying_keys_for_test(
+        &self,
+        keys: impl IntoIterator<Item = (TargetId, [u8; 32])>,
+    ) {
+        *self.peer_verifying_keys.write() = keys
+            .into_iter()
+            .filter(|(tid, _)| *tid != TargetId(0))
+            .collect();
     }
 
-    pub(crate) fn storage_peer_auth_snapshot(&self) -> (u32, Option<ZeroizingKey>) {
-        match *self.storage_peer_key.read() {
-            Some(k) => (WIRE_FLAG_HAS_AUTH_ENVELOPE, Some(ZeroizingKey::new(k))),
+    pub(crate) fn target_peer_signing_seed(&self) -> ZeroizingKey {
+        let adm = ZeroizingKey::new(self.target_node_auth_key());
+        ZeroizingKey::new(derive_target_peer_signing_seed(adm.as_bytes()))
+    }
+
+    pub(crate) fn storage_peer_signing_seed_if_enabled(&self) -> Option<ZeroizingKey> {
+        if self.meta_storage_verifying_key.read().is_some()
+            || self.require_peer_auth.load(Ordering::Acquire)
+        {
+            Some(self.target_peer_signing_seed())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn storage_peer_auth_snapshot(&self) -> (u32, Option<(TargetId, ZeroizingKey)>) {
+        match self.storage_peer_signing_seed_if_enabled() {
+            Some(seed) => (
+                WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                Some((self.config.target_id, seed)),
+            ),
             None => (0, None),
         }
     }
 
-    pub(crate) fn seal_storage_peer_bytes_with_key(
-        key: Option<&ZeroizingKey>,
+    pub(crate) fn seal_storage_peer_bytes_with_seed(
+        sender_and_seed: Option<&(TargetId, ZeroizingKey)>,
+        dest_target_id: TargetId,
         op_code: u16,
         header_ctx: zulufs_common::RpcAuthHeaderContext,
         inner: &[u8],
     ) -> Bytes {
-        if let Some(peer_key) = key {
-            Bytes::from(zulufs_common::seal_authenticated_payload(
-                ControlAuthRole::StoragePeer,
-                peer_key.as_bytes(),
+        if let Some((sender_tid, seed)) = sender_and_seed {
+            Bytes::from(seal_storage_peer_payload(
+                StoragePeerSender::Target(*sender_tid),
+                seed.as_bytes(),
+                dest_target_id,
                 op_code,
                 header_ctx,
                 current_wall_ms(),
@@ -1561,14 +1600,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     pub(crate) fn seal_storage_peer_frame(
         &self,
+        dest_target_id: TargetId,
         mut hdr: WireFrameHeader,
         inner: Bytes,
     ) -> (WireFrameHeader, Bytes) {
-        if let Some(peer_key) = self.storage_peer_key.read().map(ZeroizingKey::new) {
+        if let Some(seed) = self.storage_peer_signing_seed_if_enabled() {
             hdr.flags |= WIRE_FLAG_HAS_AUTH_ENVELOPE;
-            let sealed = zulufs_common::seal_authenticated_payload(
-                ControlAuthRole::StoragePeer,
-                peer_key.as_bytes(),
+            let sealed = seal_storage_peer_payload(
+                StoragePeerSender::Target(self.config.target_id),
+                seed.as_bytes(),
+                dest_target_id,
                 hdr.op_code,
                 hdr.auth_context(),
                 current_wall_ms(),
@@ -1578,6 +1619,36 @@ impl<K: KvEngine> StorageRpcServer<K> {
         } else {
             (hdr, inner)
         }
+    }
+
+    fn chain_table_has_unmapped_peer(&self) -> bool {
+        let ct_targets: Vec<TargetId> = {
+            let st = self.state.read();
+            st.chain_table
+                .targets
+                .iter()
+                .filter_map(|(&tid, info)| {
+                    (tid != TargetId(0)
+                        && tid != self.config.target_id
+                        && info.state != zulufs_common::TargetState::EvictedRebuilding)
+                        .then_some(tid)
+                })
+                .collect()
+        };
+        let pkeys = self.peer_verifying_keys.read();
+        ct_targets.into_iter().any(|tid| !pkeys.contains_key(&tid))
+    }
+
+    fn non_evicted_target_auth_snapshot(
+        ct: &ChainTable,
+    ) -> Vec<(TargetId, HostId, RackId, String)> {
+        ct.targets
+            .iter()
+            .filter(|&(&tid, info)| {
+                tid != TargetId(0) && info.state != zulufs_common::TargetState::EvictedRebuilding
+            })
+            .map(|(&tid, info)| (tid, info.host_id, info.rack_id, info.endpoint.clone()))
+            .collect()
     }
 
     fn record_peer_auth_nonce(
@@ -1610,42 +1681,131 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .check_and_insert(op_code, role, nonce, ts_ms, now_wall, Instant::now())
     }
 
-    pub(crate) fn peel_storage_peer_auth(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
+    #[allow(clippy::type_complexity)]
+    fn try_open_storage_peer_once<'a>(
+        &self,
+        ctx: &RpcContext,
+        payload: &'a [u8],
+        now_wall: u64,
+    ) -> (Result<(StoragePeerSender, u64, [u8; 16], &'a [u8])>, bool) {
+        let mut refreshable = false;
+        let res = open_storage_peer_payload(
+            payload,
+            ctx.header.op_code,
+            ctx.header.auth_context(),
+            self.config.target_id,
+            now_wall,
+            DEFAULT_AUTH_MAX_SKEW_MS,
+            |sender| match sender {
+                StoragePeerSender::Meta => {
+                    self.meta_storage_verifying_key.read().ok_or_else(|| {
+                        refreshable = true;
+                        ZulufsError::PermissionDenied(
+                            "meta storage verifying key not initialized".into(),
+                        )
+                    })
+                }
+                StoragePeerSender::Target(tid) if tid == self.config.target_id => {
+                    Err(ZulufsError::PermissionDenied(
+                        "storage peer RPC cannot authenticate as self".into(),
+                    ))
+                }
+                StoragePeerSender::Target(tid) => self
+                    .peer_verifying_keys
+                    .read()
+                    .get(&tid)
+                    .copied()
+                    .ok_or_else(|| {
+                        refreshable = true;
+                        ZulufsError::PermissionDenied(format!(
+                            "unknown storage peer verifying key for {tid:?}"
+                        ))
+                    }),
+            },
+        );
+        if matches!(
+            res,
+            Err(ZulufsError::PermissionDenied(ref msg))
+                if msg.contains("signature verification failed")
+        ) {
+            refreshable = true;
+        }
+        (res, refreshable)
+    }
+
+    pub(crate) async fn peel_storage_peer_auth(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<(Option<StoragePeerSender>, Bytes)> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-            let Some(peer_key) = self.storage_peer_key.read().map(ZeroizingKey::new) else {
-                return Err(ZulufsError::PermissionDenied(
-                    "storage peer auth key not initialized".into(),
-                ));
-            };
             let now_wall = current_wall_ms();
-            let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
-                &payload,
+            let (first_res, refreshable) = self.try_open_storage_peer_once(ctx, &payload, now_wall);
+            let (sender, ts_ms, nonce, inner_len) = match first_res {
+                Ok((s, ts, n, inner)) => (s, ts, n, inner.len()),
+                Err(first_err) if refreshable && !self.config.meta_endpoints.is_empty() => {
+                    let should_refresh = {
+                        let mut last = self.last_peer_key_refresh.lock();
+                        let now = Instant::now();
+                        if last.is_none_or(|prev| {
+                            now.duration_since(prev) >= Duration::from_millis(500)
+                        }) {
+                            *last = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_refresh {
+                        let _ = self.fetch_peer_auth_key_once().await;
+                        let (retry_res, _) =
+                            self.try_open_storage_peer_once(ctx, &payload, current_wall_ms());
+                        let (s, ts, n, inner) = retry_res?;
+                        (s, ts, n, inner.len())
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            self.record_peer_auth_nonce(
                 ctx.header.op_code,
-                ctx.header.auth_context(),
+                ControlAuthRole::StoragePeer,
+                nonce,
+                ts_ms,
                 now_wall,
-                DEFAULT_AUTH_MAX_SKEW_MS,
-                |role, _| match role {
-                    ControlAuthRole::StoragePeer => Ok(*peer_key.as_bytes()),
-                    _ => Err(ZulufsError::PermissionDenied(format!(
-                        "storage peer RPC requires StoragePeer authorization (rejected {role:?})"
-                    ))),
-                },
             )?;
-            self.record_peer_auth_nonce(ctx.header.op_code, role, nonce, ts_ms, now_wall)?;
-            let offset = payload.len() - inner.len();
-            Ok(payload.slice(offset..))
+            let offset = payload.len() - inner_len;
+            Ok((Some(sender), payload.slice(offset..)))
         } else if self.require_peer_auth.load(Ordering::Acquire) {
             Err(ZulufsError::PermissionDenied(
                 "storage peer RPC requires StoragePeer authentication".into(),
             ))
         } else {
-            Ok(payload)
+            Ok((None, payload))
         }
     }
 
-    fn verify_storage_delete_auth(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn peel_meta_only_storage_auth(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let (sender, inner) = self.peel_storage_peer_auth(ctx, payload).await?;
+        if let Some(StoragePeerSender::Target(tid)) = sender {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "RPC op 0x{:04x} requires Meta authorization (rejected storage target {tid:?})",
+                ctx.header.op_code
+            )));
+        }
+        Ok(inner)
+    }
+
+    async fn verify_storage_delete_auth(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-            let peer_key = self.storage_peer_key.read().map(ZeroizingKey::new);
+            if payload.first().copied() == Some(ControlAuthRole::StoragePeer as u8) {
+                return self.peel_meta_only_storage_auth(ctx, payload).await;
+            }
             let admin_key = ZeroizingKey::new(*self.target_scrub_admin_key.read());
             let break_glass_key = self
                 .target_scrub_break_glass_key
@@ -1659,13 +1819,6 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 now_wall,
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
-                    ControlAuthRole::StoragePeer => {
-                        peer_key.as_ref().map(|k| *k.as_bytes()).ok_or_else(|| {
-                            ZulufsError::PermissionDenied(
-                                "storage peer auth key not initialized".into(),
-                            )
-                        })
-                    }
                     ControlAuthRole::OperatorAdmin => Ok(*admin_key.as_bytes()),
                     ControlAuthRole::BreakGlassAdmin => break_glass_key
                         .as_ref()
@@ -1685,20 +1838,21 @@ impl<K: KvEngine> StorageRpcServer<K> {
             Ok(payload.slice(offset..))
         } else if self.require_peer_auth.load(Ordering::Acquire) {
             Err(ZulufsError::PermissionDenied(
-                "StorageDeleteChunk requires StoragePeer or OperatorAdmin authorization".into(),
+                "StorageDeleteChunk requires Meta StoragePeer or OperatorAdmin authorization"
+                    .into(),
             ))
         } else {
             Ok(payload)
         }
     }
 
-    fn verify_tombstone_auth(
+    async fn verify_tombstone_auth(
         &self,
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<(Option<WriteCapToken>, Bytes)> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-            let inner = self.peel_storage_peer_auth(ctx, payload)?;
+            let inner = self.peel_meta_only_storage_auth(ctx, payload).await?;
             Ok((None, inner))
         } else if (ctx.header.flags & WIRE_FLAG_HAS_WRITE_CAP) != 0 {
             self.peel_write_cap(ctx, payload)
@@ -1706,7 +1860,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             || self.require_write_cap.load(Ordering::Acquire)
         {
             Err(ZulufsError::PermissionDenied(
-                "StorageTombstoneRedirected requires StoragePeer auth or signed write capability"
+                "StorageTombstoneRedirected requires Meta StoragePeer auth or signed write capability"
                     .into(),
             ))
         } else {
@@ -1725,7 +1879,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
-    /// Fetches and unmasks the derived write-capability verification key via target-authenticated
+    /// Fetches and unmasks the Ed25519 write-capability verifying key via target-authenticated
     /// `PlacementGetWriteCapKey` (`0x0227`). Falls back to disabling enforcement only if a legacy
     /// MetaServer explicitly reports an unknown/unsupported op-code during rolling upgrade.
     pub(crate) async fn fetch_write_cap_key_once(&self) -> Result<()> {
@@ -1744,12 +1898,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         {
             Ok(resp) => {
                 let target_key = ZeroizingKey::new(self.target_node_auth_key());
-                let key = ZeroizingKey::new(mask_write_cap_key_for_target(
+                let key = mask_write_cap_key_for_target(
                     target_key.as_bytes(),
                     &mask_nonce,
                     &resp.masked_write_cap_key,
-                ));
-                *self.write_cap_key.write() = Some(*key.as_bytes());
+                );
+                *self.write_cap_key.write() = Some(key);
                 self.require_write_cap.store(true, Ordering::Release);
                 Ok(())
             }
@@ -1766,8 +1920,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
-    /// Fetches and unmasks the derived storage-peer authentication key and current shard
-    /// write-cap revocation epochs via target-authenticated `PlacementGetPeerAuthKey` (`0x0228`).
+    /// Fetches and unmasks the Ed25519 Meta verifying key, per-target peer verifying keys, and
+    /// current shard write-cap revocation epochs via target-authenticated `PlacementGetPeerAuthKey` (`0x0228`).
     pub(crate) async fn fetch_peer_auth_key_once(&self) -> Result<()> {
         let mask_nonce = random_auth_nonce();
         let req = GetPeerAuthKeyReq {
@@ -1781,11 +1935,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
         {
             Ok(resp) => {
                 let target_key = ZeroizingKey::new(self.target_node_auth_key());
-                let key = ZeroizingKey::new(mask_storage_peer_key_for_target(
+                let meta_vk = mask_storage_peer_key_for_target(
                     target_key.as_bytes(),
                     &mask_nonce,
                     &resp.masked_storage_peer_key,
-                ));
+                );
                 drop(target_key);
                 let _revoke_guard = self.write_cap_revoke_lock.lock().await;
                 for (shard_id, epoch) in resp.shard_cap_epochs {
@@ -1812,7 +1966,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .or_insert(epoch);
                     }
                 }
-                *self.storage_peer_key.write() = Some(*key.as_bytes());
+                *self.meta_storage_verifying_key.write() = Some(meta_vk);
+                *self.peer_verifying_keys.write() = resp
+                    .peer_verifying_keys
+                    .into_iter()
+                    .filter(|(tid, _)| *tid != TargetId(0))
+                    .collect();
                 self.peer_auth_epochs_synced.store(true, Ordering::Release);
                 self.require_peer_auth.store(true, Ordering::Release);
                 Ok(())
@@ -1836,7 +1995,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let payload = self.peel_storage_peer_auth(ctx, payload)?;
+        let payload = self.peel_meta_only_storage_auth(ctx, payload).await?;
         let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(&payload)?;
         let now_ms = current_wall_ms();
         let retention_ms = req.retention_until_ms.max(now_ms.saturating_add(120_000));
@@ -2122,10 +2281,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let resp: TargetHeartbeatResp = self
             .call_meta_leader(RpcOpCode::PlacementTargetHeartbeat, &req)
             .await?;
+        let mut targets_changed = false;
         if resp.heartbeat_seq == seq {
             let advanced = {
                 let mut st = self.state.write();
                 let prev_ep = st.chain_table.table_epoch;
+                let prev_targets = Self::non_evicted_target_auth_snapshot(&st.chain_table);
                 let was_readable = st.is_locally_readable();
                 if self.autonomy.is_fenced_for_fatal_io() {
                     st.lease = None;
@@ -2159,6 +2320,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     st.lease = None;
                 }
                 st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
+                let next_targets = Self::non_evicted_target_auth_snapshot(&st.chain_table);
+                targets_changed = next_targets != prev_targets;
                 self.prune_stale_4b_state(&st.chain_table);
                 st.chain_table.table_epoch > prev_ep
             };
@@ -2172,8 +2335,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
             {
                 let _ = self.fetch_write_cap_key_once().await;
             }
-            if (self.storage_peer_key.read().is_none()
-                || !self.peer_auth_epochs_synced.load(Ordering::Acquire))
+            let need_peer_refresh = self.meta_storage_verifying_key.read().is_none()
+                || !self.peer_auth_epochs_synced.load(Ordering::Acquire)
+                || targets_changed
+                || self.chain_table_has_unmapped_peer();
+            if need_peer_refresh
                 && (self.require_peer_auth.load(Ordering::Acquire) || seq.is_multiple_of(30))
             {
                 let _ = self.fetch_peer_auth_key_once().await;
@@ -2212,7 +2378,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 "PlacementPollHealingTasks chain-table refresh timed out".into(),
             )
         })??;
+        let prev_targets = Self::non_evicted_target_auth_snapshot(&self.state.read().chain_table);
         self.apply_fresh_chain_table(resp.chain_table);
+        let next_targets = Self::non_evicted_target_auth_snapshot(&self.state.read().chain_table);
+        if self.require_peer_auth.load(Ordering::Acquire)
+            && (next_targets != prev_targets || self.chain_table_has_unmapped_peer())
+        {
+            let _ = self.fetch_peer_auth_key_once().await;
+        }
         Ok(())
     }
 
@@ -2513,7 +2686,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 Ok(bytes)
             }
             RpcOpCode::StorageDeleteChunk => {
-                let payload = self.verify_storage_delete_auth(&ctx, payload)?;
+                let payload = self.verify_storage_delete_auth(&ctx, payload).await?;
                 let req: StorageDeleteChunkReq = zulufs_common::decode_compact(&payload)?;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
                 let is_head = self
@@ -2533,7 +2706,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
             }
             RpcOpCode::StorageTruncateChunk => {
-                let payload = self.peel_storage_peer_auth(&ctx, payload)?;
+                let payload = self.peel_meta_only_storage_auth(&ctx, payload).await?;
                 let req: StorageTruncateChunkReq = zulufs_common::decode_compact(&payload)?;
                 self.validate_head_write(req.chain_id, req.chain_epoch)?;
                 let resp = self.replicate_truncate_as_head(&req).await?;
@@ -2541,7 +2714,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             RpcOpCode::StorageTombstoneRedirected => {
                 let used_write_cap = (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) == 0;
-                let (cap, payload) = self.verify_tombstone_auth(&ctx, payload)?;
+                let (cap, payload) = self.verify_tombstone_auth(&ctx, payload).await?;
                 let req: StorageTombstoneRedirectedReq = zulufs_common::decode_compact(&payload)?;
                 if used_write_cap {
                     if !req.freeze_only
@@ -5417,8 +5590,9 @@ mod tests {
                         let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
                             ZulufsError::EntryNotFound("unregistered mock target".into())
                         })?;
-                        let cap_key =
-                            zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                        let cap_key = zulufs_common::derive_write_cap_verifying_key(
+                            &default_node_auth_secret(),
+                        );
                         let resp = zulufs_common::GetWriteCapKeyResp {
                             masked_write_cap_key: mask_write_cap_key_for_target(
                                 &key,
@@ -5434,11 +5608,22 @@ mod tests {
                     }
                     RpcOpCode::PlacementGetPeerAuthKey => {
                         let req: GetPeerAuthKeyReq = zulufs_common::decode_compact(inner)?;
-                        let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
-                            ZulufsError::EntryNotFound("unregistered mock target".into())
-                        })?;
-                        let peer_key =
-                            zulufs_common::derive_storage_peer_key(&default_node_auth_secret());
+                        let (key, peer_verifying_keys) = {
+                            let map = target_keys.lock();
+                            let key = *map.get(&req.target_id).ok_or_else(|| {
+                                ZulufsError::EntryNotFound("unregistered mock target".into())
+                            })?;
+                            let pks = map
+                                .iter()
+                                .map(|(&tid, tk)| {
+                                    (tid, zulufs_common::derive_target_peer_verifying_key(tk))
+                                })
+                                .collect();
+                            (key, pks)
+                        };
+                        let peer_key = zulufs_common::derive_meta_storage_verifying_key(
+                            &default_node_auth_secret(),
+                        );
                         let resp = GetPeerAuthKeyResp {
                             masked_storage_peer_key: mask_storage_peer_key_for_target(
                                 &key,
@@ -5446,6 +5631,7 @@ mod tests {
                                 &peer_key,
                             ),
                             shard_cap_epochs: Vec::new(),
+                            peer_verifying_keys,
                         };
                         Ok(seal_with_key(
                             &key,
@@ -7409,8 +7595,9 @@ mod tests {
                             let req: zulufs_common::GetWriteCapKeyReq =
                                 zulufs_common::decode_compact(inner)?;
                             let key = *target_keys.lock().get(&req.target_id).unwrap();
-                            let cap_key =
-                                zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                            let cap_key = zulufs_common::derive_write_cap_verifying_key(
+                                &default_node_auth_secret(),
+                            );
                             let raw = zulufs_common::encode_compact(
                                 &zulufs_common::GetWriteCapKeyResp {
                                     masked_write_cap_key: mask_write_cap_key_for_target(
@@ -7431,9 +7618,20 @@ mod tests {
                         }
                         RpcOpCode::PlacementGetPeerAuthKey => {
                             let req: GetPeerAuthKeyReq = zulufs_common::decode_compact(inner)?;
-                            let key = *target_keys.lock().get(&req.target_id).unwrap();
-                            let peer_key =
-                                zulufs_common::derive_storage_peer_key(&default_node_auth_secret());
+                            let (key, peer_verifying_keys) = {
+                                let map = target_keys.lock();
+                                let key = *map.get(&req.target_id).unwrap();
+                                let pks = map
+                                    .iter()
+                                    .map(|(&tid, tk)| {
+                                        (tid, zulufs_common::derive_target_peer_verifying_key(tk))
+                                    })
+                                    .collect();
+                                (key, pks)
+                            };
+                            let peer_key = zulufs_common::derive_meta_storage_verifying_key(
+                                &default_node_auth_secret(),
+                            );
                             let raw = zulufs_common::encode_compact(&GetPeerAuthKeyResp {
                                 masked_storage_peer_key: mask_storage_peer_key_for_target(
                                     &key,
@@ -7441,6 +7639,7 @@ mod tests {
                                     &peer_key,
                                 ),
                                 shard_cap_epochs: Vec::new(),
+                                peer_verifying_keys,
                             })?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
@@ -7870,8 +8069,9 @@ mod tests {
                             let req: zulufs_common::GetWriteCapKeyReq =
                                 zulufs_common::decode_compact(inner)?;
                             let key = *target_keys.lock().get(&req.target_id).unwrap();
-                            let cap_key =
-                                zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                            let cap_key = zulufs_common::derive_write_cap_verifying_key(
+                                &default_node_auth_secret(),
+                            );
                             let raw = zulufs_common::encode_compact(
                                 &zulufs_common::GetWriteCapKeyResp {
                                     masked_write_cap_key: mask_write_cap_key_for_target(
@@ -7892,9 +8092,20 @@ mod tests {
                         }
                         RpcOpCode::PlacementGetPeerAuthKey => {
                             let req: GetPeerAuthKeyReq = zulufs_common::decode_compact(inner)?;
-                            let key = *target_keys.lock().get(&req.target_id).unwrap();
-                            let peer_key =
-                                zulufs_common::derive_storage_peer_key(&default_node_auth_secret());
+                            let (key, peer_verifying_keys) = {
+                                let map = target_keys.lock();
+                                let key = *map.get(&req.target_id).unwrap();
+                                let pks = map
+                                    .iter()
+                                    .map(|(&tid, tk)| {
+                                        (tid, zulufs_common::derive_target_peer_verifying_key(tk))
+                                    })
+                                    .collect();
+                                (key, pks)
+                            };
+                            let peer_key = zulufs_common::derive_meta_storage_verifying_key(
+                                &default_node_auth_secret(),
+                            );
                             let raw = zulufs_common::encode_compact(&GetPeerAuthKeyResp {
                                 masked_storage_peer_key: mask_storage_peer_key_for_target(
                                     &key,
@@ -7902,6 +8113,7 @@ mod tests {
                                     &peer_key,
                                 ),
                                 shard_cap_epochs: Vec::new(),
+                                peer_verifying_keys,
                             })?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
@@ -8183,10 +8395,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let cap_key = [0x11u8; 32];
-        let peer_key = [0x22u8; 32];
-        srv1.set_write_cap_key_for_test(Some(cap_key), true);
-        srv1.set_storage_peer_key_for_test(Some(peer_key), true);
+        let cap_seed = [0x11u8; 32];
+        let cap_vk = zulufs_common::ed25519_public_key(&cap_seed);
+        let meta_seed = [0x22u8; 32];
+        let meta_vk = zulufs_common::ed25519_public_key(&meta_seed);
+        srv1.set_write_cap_key_for_test(Some(cap_vk), true);
+        srv1.set_storage_peer_key_for_test(Some(meta_vk), true);
 
         let rev_req = StorageRevokeWriteCapReq {
             shard_id: HomeShardId(0),
@@ -8204,9 +8418,10 @@ mod tests {
             0,
             0,
         );
-        let sealed = zulufs_common::seal_authenticated_payload(
-            ControlAuthRole::StoragePeer,
-            &peer_key,
+        let sealed = seal_storage_peer_payload(
+            StoragePeerSender::Meta,
+            &meta_seed,
+            TargetId(1),
             RpcOpCode::StorageRevokeWriteCap as u16,
             hdr.auth_context(),
             current_wall_ms(),
@@ -8241,10 +8456,10 @@ mod tests {
         )
         .await
         .unwrap();
-        srv2.set_write_cap_key_for_test(Some(cap_key), true);
+        srv2.set_write_cap_key_for_test(Some(cap_vk), true);
         let exp = current_wall_ms().saturating_add(60_000);
         let old_inode_cap =
-            WriteCapToken::sign(&cap_key, ino, 0, ChainId(1), 0, 4, 3, Some(4096), exp);
+            WriteCapToken::sign(&cap_seed, ino, 0, ChainId(1), 0, 4, 3, Some(4096), exp);
         assert!(matches!(
             srv2.enforce_write_cap(
                 Some(&old_inode_cap),
@@ -8256,8 +8471,17 @@ mod tests {
             ),
             Err(ZulufsError::PermissionDenied(_))
         ));
-        let old_epoch_cap =
-            WriteCapToken::sign(&cap_key, other_ino, 0, ChainId(1), 0, 0, 2, Some(4096), exp);
+        let old_epoch_cap = WriteCapToken::sign(
+            &cap_seed,
+            other_ino,
+            0,
+            ChainId(1),
+            0,
+            0,
+            2,
+            Some(4096),
+            exp,
+        );
         assert!(matches!(
             srv2.enforce_write_cap(
                 Some(&old_epoch_cap),
@@ -8269,7 +8493,8 @@ mod tests {
             ),
             Err(ZulufsError::PermissionDenied(_))
         ));
-        let fresh_cap = WriteCapToken::sign(&cap_key, ino, 0, ChainId(1), 0, 5, 3, Some(4096), exp);
+        let fresh_cap =
+            WriteCapToken::sign(&cap_seed, ino, 0, ChainId(1), 0, 5, 3, Some(4096), exp);
         assert!(
             srv2.enforce_write_cap(
                 Some(&fresh_cap),
@@ -8320,10 +8545,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let cap_key = [0x31u8; 32];
-        let peer_key = [0x32u8; 32];
-        srv1.set_write_cap_key_for_test(Some(cap_key), true);
-        srv1.set_storage_peer_key_for_test(Some(peer_key), true);
+        let cap_seed = [0x31u8; 32];
+        let cap_vk = zulufs_common::ed25519_public_key(&cap_seed);
+        let meta_seed = [0x32u8; 32];
+        let meta_vk = zulufs_common::ed25519_public_key(&meta_seed);
+        srv1.set_write_cap_key_for_test(Some(cap_vk), true);
+        srv1.set_storage_peer_key_for_test(Some(meta_vk), true);
 
         let tcp = TcpTransport::new();
         let transport = DualModeTransport::tcp_only(Arc::clone(&tcp), DualModeConfig::default());
@@ -8351,9 +8578,10 @@ mod tests {
                     0,
                     0,
                 );
-                let sealed = zulufs_common::seal_authenticated_payload(
-                    ControlAuthRole::StoragePeer,
-                    &peer_key,
+                let sealed = seal_storage_peer_payload(
+                    StoragePeerSender::Meta,
+                    &meta_seed,
+                    TargetId(1),
                     RpcOpCode::StorageRevokeWriteCap as u16,
                     hdr.auth_context(),
                     current_wall_ms(),
@@ -8416,8 +8644,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let peer_key = [0x44u8; 32];
-        srv.set_storage_peer_key_for_test(Some(peer_key), true);
+        let meta_seed = [0x44u8; 32];
+        let meta_vk = zulufs_common::ed25519_public_key(&meta_seed);
+        srv.set_storage_peer_key_for_test(Some(meta_vk), true);
         let cid = ChainId(1);
         let mut targets = std::collections::BTreeMap::new();
         targets.insert(
@@ -8513,9 +8742,10 @@ mod tests {
                 0,
             )
             .with_chain_scope(cid, ChainEpoch(1), false);
-            let sealed = Bytes::from(zulufs_common::seal_authenticated_payload(
-                ControlAuthRole::StoragePeer,
-                &peer_key,
+            let sealed = Bytes::from(seal_storage_peer_payload(
+                StoragePeerSender::Meta,
+                &meta_seed,
+                TargetId(1),
                 op as u16,
                 hdr.auth_context(),
                 current_wall_ms(),
@@ -8586,9 +8816,11 @@ mod tests {
         .await
         .unwrap();
         let cap_key = [0x51u8; 32];
-        let peer_key = [0x52u8; 32];
-        srv.set_write_cap_key_for_test(Some(cap_key), true);
-        srv.set_storage_peer_key_for_test(Some(peer_key), true);
+        let cap_vk = zulufs_common::ed25519_public_key(&cap_key);
+        let meta_seed = [0x52u8; 32];
+        let meta_vk = zulufs_common::ed25519_public_key(&meta_seed);
+        srv.set_write_cap_key_for_test(Some(cap_vk), true);
+        srv.set_storage_peer_key_for_test(Some(meta_vk), true);
 
         let cid = ChainId(1);
         let mut targets = std::collections::BTreeMap::new();
@@ -8810,9 +9042,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let cap_key =
-            zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
-        srv.set_write_cap_key_for_test(Some(cap_key), true);
+        let cap_key = zulufs_common::derive_write_cap_signing_seed(
+            &zulufs_common::default_node_auth_secret(),
+        );
+        let cap_vk = zulufs_common::derive_write_cap_verifying_key(
+            &zulufs_common::default_node_auth_secret(),
+        );
+        srv.set_write_cap_key_for_test(Some(cap_vk), true);
 
         let ino = InodeId::new(HomeShardId(0), 3301).unwrap();
         let chunk0 = ChunkId::new(ino, 0);

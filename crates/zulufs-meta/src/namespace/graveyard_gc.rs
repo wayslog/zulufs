@@ -15,9 +15,9 @@ use zulufs_common::{
     AllocView, ChainEpoch, ChainId, ChainTable, ChunkAllocMap, ChunkId, ChunkStripeRecord,
     ChunkVersion, ControlAuthRole, GetAllocViewReq, GetAllocViewResp, GetChainTableReq,
     GetChainTableResp, Result, RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq,
-    StorageTruncateChunkReq, StripeSeed, TargetState, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader,
-    ZulufsError, current_wall_ms, open_authenticated_admin_response, random_auth_nonce,
-    seal_authenticated_payload_with_nonce,
+    StorageTruncateChunkReq, StripeSeed, TargetId, TargetState, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    WireFrameHeader, ZulufsError, current_wall_ms, open_authenticated_admin_response,
+    random_auth_nonce, seal_authenticated_payload_with_nonce,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -334,20 +334,21 @@ impl Drop for ZeroizingSecret {
 
 fn seal_storage_peer_frame_payload(
     node_secret: &[u8; 32],
+    dest_target_id: TargetId,
     op_code: RpcOpCode,
     header_ctx: zulufs_common::RpcAuthHeaderContext,
     inner: &[u8],
 ) -> Result<Bytes> {
-    let mut peer_key = zulufs_common::derive_storage_peer_key(node_secret);
-    let sealed = zulufs_common::seal_authenticated_payload(
-        zulufs_common::ControlAuthRole::StoragePeer,
-        &peer_key,
+    let meta_seed = ZeroizingSecret(zulufs_common::derive_meta_storage_signing_seed(node_secret));
+    let sealed = zulufs_common::seal_storage_peer_payload(
+        zulufs_common::StoragePeerSender::Meta,
+        &meta_seed.0,
+        dest_target_id,
         op_code as u16,
         header_ctx,
         zulufs_common::current_wall_ms(),
         inner,
     );
-    peer_key.fill(0);
     Ok(Bytes::from(sealed))
 }
 
@@ -400,6 +401,7 @@ pub(crate) async fn send_storage_delete(
     .with_chain_scope(chain_id, entry.chain_epoch, false);
     let payload = seal_storage_peer_frame_payload(
         node_secret,
+        head_tid,
         RpcOpCode::StorageDeleteChunk,
         hdr.auth_context(),
         &inner,
@@ -460,6 +462,7 @@ pub(crate) async fn send_storage_truncate(
     .with_chain_scope(chain_id, entry.chain_epoch, false);
     let payload = seal_storage_peer_frame_payload(
         node_secret,
+        head_tid,
         RpcOpCode::StorageTruncateChunk,
         hdr.auth_context(),
         &inner,
@@ -520,6 +523,7 @@ pub(crate) async fn send_storage_tombstone(
         .with_chain_scope(old_chain, entry.chain_epoch, false);
         let payload = seal_storage_peer_frame_payload(
             node_secret,
+            *tid,
             RpcOpCode::StorageTombstoneRedirected,
             hdr.auth_context(),
             &inner,
@@ -567,10 +571,37 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
             ChunkAllocMap::Dense { chunk_count } => *chunk_count > 0,
             ChunkAllocMap::Sparse(bm) => !bm.is_empty(),
         };
+        let cr_prefix =
+            crate::namespace::types::encode_pending_chunk_redirect_inode_prefix(rec.inode_id);
+        let cr_rows = kv.scan_prefix(cfs.state_cf, &cr_prefix).await?;
+        let needs_storage_delete = has_chunks || !cr_rows.is_empty();
         let mut all_ok = true;
+        if needs_storage_delete {
+            if chain_table_opt.is_none() {
+                // Topology not ready yet — retry on the next pass, NEVER leak slots!
+                continue;
+            }
+            // Bump and durably deliver a strictly newer per-inode write-cap generation BEFORE
+            // deleting any physical chunks so an unexpired WriteCapToken (including cap_gen == 0)
+            // can never recreate replicas after Graveyard reclamation (`PR #29 5105457811`).
+            let freeze_until_ms = current_wall_ms().saturating_add(30_000);
+            let raw_gen = ns
+                .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                    inode_id: rec.inode_id,
+                    freeze_until_ms,
+                })
+                .await?;
+            let new_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
+            if ns
+                .push_storage_write_cap_revoke(Some((rec.inode_id, new_gen)), None, true)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+        }
         if has_chunks {
             let Some(ref chain_table) = chain_table_opt else {
-                // Topology not ready yet — retry on the next pass, NEVER leak slots!
                 continue;
             };
             let chunk_iter: Box<dyn Iterator<Item = u32> + Send> = match &rec.alloc_map {
@@ -618,36 +649,31 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                 }
             }
         }
-        if all_ok {
-            let cr_prefix =
-                crate::namespace::types::encode_pending_chunk_redirect_inode_prefix(rec.inode_id);
-            let cr_rows = kv.scan_prefix(cfs.state_cf, &cr_prefix).await?;
-            if !cr_rows.is_empty() {
-                let Some(ref chain_table) = chain_table_opt else {
+        if all_ok && !cr_rows.is_empty() {
+            let Some(ref chain_table) = chain_table_opt else {
+                continue;
+            };
+            for (cr_k, cr_v) in cr_rows {
+                if cr_k.len() != 15 {
                     continue;
-                };
-                for (cr_k, cr_v) in cr_rows {
-                    if cr_k.len() != 15 {
-                        continue;
-                    }
-                    let pending: PendingChunkRedirect = zulufs_common::decode_compact(&cr_v)?;
-                    let chunk_idx = u32::from_be_bytes(cr_k[11..15].try_into().expect("4 bytes"));
-                    let chunk_id = ChunkId::new(rec.inode_id, chunk_idx);
-                    if !chain_table.chains.contains_key(&pending.candidate_chain)
-                        || send_storage_delete(
-                            transport,
-                            chain_table,
-                            pending.candidate_chain,
-                            chunk_id,
-                            None,
-                            &node_secret.0,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        all_ok = false;
-                        break;
-                    }
+                }
+                let pending: PendingChunkRedirect = zulufs_common::decode_compact(&cr_v)?;
+                let chunk_idx = u32::from_be_bytes(cr_k[11..15].try_into().expect("4 bytes"));
+                let chunk_id = ChunkId::new(rec.inode_id, chunk_idx);
+                if !chain_table.chains.contains_key(&pending.candidate_chain)
+                    || send_storage_delete(
+                        transport,
+                        chain_table,
+                        pending.candidate_chain,
+                        chunk_id,
+                        None,
+                        &node_secret.0,
+                    )
+                    .await
+                    .is_err()
+                {
+                    all_ok = false;
+                    break;
                 }
             }
         }
@@ -1137,21 +1163,38 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         Err(_) => continue,
                     }
                 }
-                let cur_cap_gen = crate::namespace::m5_enterprise::load_inode_write_cap_gen(
+                let mut target_cap_gen = crate::namespace::m5_enterprise::load_inode_write_cap_gen(
                     kv.as_ref(),
                     cfs,
                     chunk_id.inode_id,
                 )
                 .await
                 .unwrap_or(0);
-                if cur_cap_gen > 0 {
+                if target_cap_gen == 0 {
+                    let freeze_until_ms = current_wall_ms().saturating_add(30_000);
+                    let raw_gen = ns
+                        .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                            inode_id: chunk_id.inode_id,
+                            freeze_until_ms,
+                        })
+                        .await?;
+                    target_cap_gen = zulufs_common::decode_compact(&raw_gen)?;
                     let _ = ns
-                        .push_storage_write_cap_revoke(
-                            Some((chunk_id.inode_id, cur_cap_gen)),
-                            None,
-                            false,
-                        )
+                        .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap {
+                            inode_id: chunk_id.inode_id,
+                        })
                         .await;
+                }
+                if ns
+                    .push_storage_write_cap_revoke(
+                        Some((chunk_id.inode_id, target_cap_gen)),
+                        None,
+                        true,
+                    )
+                    .await
+                    .is_err()
+                {
+                    continue;
                 }
                 let del_res = match send_storage_delete(
                     transport,

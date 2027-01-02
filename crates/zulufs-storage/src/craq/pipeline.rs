@@ -12,8 +12,9 @@ use zulufs_common::{
     CraqForwardTruncateResp, CraqForwardWriteReq, CraqForwardWriteResp, CraqHydrateRedirectReq,
     CraqHydrateRedirectResp, DetachTailLearnerReq, DetachTailLearnerResp, Result, RmaWindowDesc,
     RpcOpCode, SUBBLOCK_SIZE_BYTES, StorageDeleteChunkReq, StorageDeleteChunkResp,
-    StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq, StorageWriteChunkResp,
-    TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums, ZulufsError,
+    StoragePeerSender, StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq,
+    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums,
+    ZulufsError,
 };
 use zulufs_io::{BufClass, FixedBufSlice, HopChannel};
 use zulufs_kv::KvEngine;
@@ -27,6 +28,41 @@ use crate::worker::{DurableWriteReq, StorageTarget, WriteChecksums};
 
 /// Synchronous `4b. TailSyncing` forward circuit-breaker timeout (`ADR-0012`).
 pub const TAIL_LEARNER_CB_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Validates that an authenticated CRAQ peer RPC sender is strictly the immediate upstream
+/// chain member (or `Tail` when `my_tid` is the `4b. TailSyncing` learner).
+fn authorize_upstream_craq_sender(
+    sender: Option<StoragePeerSender>,
+    members: &[TargetId],
+    tail_learner: Option<TargetId>,
+    my_tid: TargetId,
+    op_name: &str,
+) -> Result<()> {
+    let Some(s) = sender else {
+        return Ok(());
+    };
+    if tail_learner == Some(my_tid) {
+        let ok = members
+            .last()
+            .copied()
+            .is_some_and(|tail_tid| s == StoragePeerSender::Target(tail_tid));
+        if !ok {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op_name} to 4b learner rejected unauthorized sender {s:?}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(pos) = members.iter().position(|&t| t == my_tid) {
+        let ok = pos > 0 && s == StoragePeerSender::Target(members[pos - 1]);
+        if !ok {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op_name} rejected unauthorized sender {s:?} (expected immediate upstream)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Converts local [`WriteChecksums`] to wire [`WireWriteChecksums`].
 pub fn local_to_wire_checksums(cs: &WriteChecksums) -> WireWriteChecksums {
@@ -979,15 +1015,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
         //      never stamps a version or persists a `Dirty` shadow.
         //    - If cancelled (or local KV commit fails) after stamping, reconcile the abandoned
         //      version and reseed `head_coord` before allowing subsequent writes.
-        let (cancel_next_ep, cancel_tail_ep) =
+        let (cancel_next_peer, cancel_tail_ep) =
             match self.chain_members_and_learner(chain_id, chain_epoch) {
                 Ok((members, _)) => {
-                    let next_ep = members.get(1).and_then(|&t| self.target_endpoint(t).ok());
+                    let next_peer = members
+                        .get(1)
+                        .and_then(|&t| self.target_endpoint(t).ok().map(|ep| (t, ep)));
                     let tail_ep = members
                         .last()
                         .filter(|&&t| t != self.target_id())
                         .and_then(|&t| self.target_endpoint(t).ok());
-                    (next_ep, tail_ep)
+                    (next_peer, tail_ep)
                 }
                 Err(_) => (None, None),
             };
@@ -1033,10 +1071,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             target: Arc::clone(self.target()),
             head_coord: Arc::clone(self.head_coord()),
             peer_client: Arc::clone(self.peer_client()),
-            storage_peer_key: self
-                .storage_peer_key()
-                .map(crate::rpc_server::ZeroizingKey::new),
-            next_ep: cancel_next_ep.clone(),
+            peer_signer: self.storage_peer_auth_snapshot().1,
+            next_peer: cancel_next_peer.clone(),
             tail_ep: cancel_tail_ep.clone(),
             chain_id,
             chain_epoch,
@@ -1058,8 +1094,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     HeadStampGateState::Pending | HeadStampGateState::Cancelled => None,
                 };
                 if let Some(abandoned_ver) = stamped_ver {
-                    if let Some(ref next_ep) = cancel_next_ep {
+                    if let Some((next_tid, ref next_ep)) = cancel_next_peer {
                         self.rollback_whole_chain_from_head(
+                            next_tid,
                             next_ep,
                             chain_id,
                             chain_epoch,
@@ -1092,7 +1129,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 self.validate_head_write(chain_id, chain_epoch)?;
                 let next_ep = self.target_endpoint(next_tid)?;
                 let wire_cs = local_to_wire_checksums(&checksums);
-                let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
+                let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
                 let fwd_hdr = WireFrameHeader::new(
                     RpcOpCode::CraqForwardWrite as u16,
                     auth_flag,
@@ -1129,8 +1166,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         rma_window,
                     };
                     let inner = zulufs_common::encode_compact_bytes(&fwd_req)?;
-                    Ok(crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
-                        peer_key_snap.as_ref(),
+                    Ok(crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        next_tid,
                         RpcOpCode::CraqForwardWrite as u16,
                         fwd_hdr.auth_context(),
                         &inner,
@@ -1148,6 +1186,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     | e @ ZulufsError::InvalidArgument(_),
                 ) => {
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         chain_id,
                         chain_epoch,
@@ -1167,6 +1206,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     // Downstream Tail timed out or was rolled back by a sibling failure: drive
                     // authoritative Tail-ceiling rollback across Tail -> Mid -> Head (`B-P0-1`)!
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         chain_id,
                         chain_epoch,
@@ -1290,11 +1330,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let payload = self.peel_storage_peer_auth(ctx, payload)?;
+        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
         let req: CraqForwardWriteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(sender, &members, tail_learner, my_tid, "CraqForwardWrite")?;
         let recv_hop = if tail_learner == Some(my_tid) {
             HopChannel::AdminBg
         } else if members.last() == Some(&my_tid) {
@@ -1779,7 +1820,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let next_tid = members[pos + 1];
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let next_ep = self.target_endpoint(next_tid)?;
-        let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
+        let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
         let fwd_hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
             auth_flag,
@@ -1803,8 +1844,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 next_req.rma_window = rma_window;
                 let inner = zulufs_common::encode_compact_bytes(&next_req)?;
                 Ok(
-                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
-                        peer_key_snap.as_ref(),
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        next_tid,
                         RpcOpCode::CraqForwardWrite as u16,
                         fwd_hdr.auth_context(),
                         &inner,
@@ -1894,7 +1936,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return;
         };
         let wire_cs = local_to_wire_checksums(checksums);
-        let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
+        let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
             auth_flag,
@@ -1932,8 +1974,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 };
                 let inner = zulufs_common::encode_compact_bytes(&fwd)?;
                 Ok(
-                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
-                        peer_key_snap.as_ref(),
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        learner_tid,
                         RpcOpCode::CraqForwardWrite as u16,
                         hdr.auth_context(),
                         &inner,
@@ -1994,8 +2037,8 @@ struct HeadLocalWriteCancelGuard<K: KvEngine> {
     target: Arc<StorageTarget<K>>,
     head_coord: Arc<ChunkHeadCoordinator>,
     peer_client: Arc<DualModeTransport>,
-    storage_peer_key: Option<crate::rpc_server::ZeroizingKey>,
-    next_ep: Option<EndpointAddr>,
+    peer_signer: Option<(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_peer: Option<(TargetId, EndpointAddr)>,
     tail_ep: Option<EndpointAddr>,
     chain_id: ChainId,
     chain_epoch: ChainEpoch,
@@ -2032,8 +2075,8 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
         let target = Arc::clone(&self.target);
         let head_coord = Arc::clone(&self.head_coord);
         let peer_client = Arc::clone(&self.peer_client);
-        let storage_peer_key = self.storage_peer_key.take();
-        let next_ep = self.next_ep.take();
+        let peer_signer = self.peer_signer.take();
+        let next_peer = self.next_peer.take();
         let tail_ep = self.tail_ep.take();
         let chain_id = self.chain_id;
         let chain_epoch = self.chain_epoch;
@@ -2041,12 +2084,13 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
         let min_valid_truncate_seq = self.min_valid_truncate_seq;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Some(ref next_ep) = next_ep {
+                if let Some((next_tid, ref next_ep)) = next_peer {
                     reconcile_head_with_downstream(
                         &target,
                         &head_coord,
                         &peer_client,
-                        storage_peer_key.as_ref(),
+                        peer_signer.as_ref(),
+                        next_tid,
                         next_ep,
                         tail_ep.as_ref(),
                         chain_id,
@@ -2077,7 +2121,8 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
 #[allow(clippy::too_many_arguments)]
 async fn send_chain_rollback_uncommitted_with_client(
     peer_client: &Arc<DualModeTransport>,
-    storage_peer_key: Option<&crate::rpc_server::ZeroizingKey>,
+    peer_signer: Option<&(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_tid: TargetId,
     next_ep: &EndpointAddr,
     chain_id: ChainId,
     chain_epoch: ChainEpoch,
@@ -2103,11 +2148,12 @@ async fn send_chain_rollback_uncommitted_with_client(
     )
     .with_chain_scope(chain_id, chain_epoch, false);
     let inner = zulufs_common::encode_compact(&req)?;
-    let payload = if let Some(peer_key) = storage_peer_key {
+    let payload = if let Some((sender_tid, seed)) = peer_signer {
         hdr.flags |= zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE;
-        Bytes::from(zulufs_common::seal_authenticated_payload(
-            zulufs_common::ControlAuthRole::StoragePeer,
-            peer_key.as_bytes(),
+        Bytes::from(zulufs_common::seal_storage_peer_payload(
+            StoragePeerSender::Target(*sender_tid),
+            seed.as_bytes(),
+            next_tid,
             hdr.op_code,
             hdr.auth_context(),
             zulufs_common::current_wall_ms(),
@@ -2157,7 +2203,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
     target: &StorageTarget<K>,
     head_coord: &ChunkHeadCoordinator,
     peer_client: &Arc<DualModeTransport>,
-    storage_peer_key: Option<&crate::rpc_server::ZeroizingKey>,
+    peer_signer: Option<&(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_tid: TargetId,
     next_ep: &EndpointAddr,
     tail_ep: Option<&EndpointAddr>,
     chain_id: ChainId,
@@ -2176,7 +2223,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
             );
             let _ = send_chain_rollback_uncommitted_with_client(
                 peer_client,
-                storage_peer_key,
+                peer_signer,
+                next_tid,
                 next_ep,
                 chain_id,
                 chain_epoch,
@@ -2194,7 +2242,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
             );
             let _ = send_chain_rollback_uncommitted_with_client(
                 peer_client,
-                storage_peer_key,
+                peer_signer,
+                next_tid,
                 next_ep,
                 chain_id,
                 chain_epoch,
@@ -2213,7 +2262,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
     };
     match send_chain_rollback_uncommitted_with_client(
         peer_client,
-        storage_peer_key,
+        peer_signer,
+        next_tid,
         next_ep,
         chain_id,
         chain_epoch,
@@ -2322,20 +2372,21 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
+    #[allow(clippy::too_many_arguments)]
     async fn send_chain_rollback_uncommitted(
         &self,
+        next_tid: TargetId,
         next_ep: &EndpointAddr,
         chain_id: ChainId,
         chain_epoch: ChainEpoch,
         chunk_id: ChunkId,
         committed_ceiling: ChunkVersion,
     ) -> Result<ChunkVersion> {
-        let peer_key = self
-            .storage_peer_key()
-            .map(crate::rpc_server::ZeroizingKey::new);
+        let peer_signer = self.storage_peer_auth_snapshot().1;
         send_chain_rollback_uncommitted_with_client(
             self.peer_client(),
-            peer_key.as_ref(),
+            peer_signer.as_ref(),
+            next_tid,
             next_ep,
             chain_id,
             chain_epoch,
@@ -2377,6 +2428,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     #[allow(clippy::too_many_arguments)]
     async fn rollback_whole_chain_from_head(
         &self,
+        next_tid: TargetId,
         next_ep: &EndpointAddr,
         chain_id: ChainId,
         chain_epoch: ChainEpoch,
@@ -2395,14 +2447,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .filter(|&tid| tid != self.target_id())
             })
             .and_then(|tail_tid| self.target_endpoint(tail_tid).ok());
-        let peer_key = self
-            .storage_peer_key()
-            .map(crate::rpc_server::ZeroizingKey::new);
+        let peer_signer = self.storage_peer_auth_snapshot().1;
         reconcile_head_with_downstream(
             self.target(),
             self.head_coord(),
             self.peer_client(),
-            peer_key.as_ref(),
+            peer_signer.as_ref(),
+            next_tid,
             next_ep,
             tail_ep.as_ref(),
             chain_id,
@@ -2424,7 +2475,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let payload = self.peel_storage_peer_auth(ctx, payload)?;
+        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
         let req: CraqCommitCleanReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, tail_learner) =
@@ -2435,11 +2486,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 actual: req.chain_epoch,
             },
         )?;
+        if let Some(s) = sender {
+            let ok = pos > 0 && s == StoragePeerSender::Target(members[pos - 1]);
+            if !ok {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "CraqCommitClean rejected unauthorized sender {s:?} (expected immediate upstream)"
+                )));
+            }
+        }
         let committed_version = if req.rollback_uncommitted_above {
             if let Some(&next_tid) = members.get(pos + 1) {
                 let next_ep = self.target_endpoint(next_tid)?;
                 let tail_committed = self
                     .send_chain_rollback_uncommitted(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -2554,7 +2614,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 0,
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
-            let (hdr, sealed_payload) = self.seal_storage_peer_frame(hdr, payload);
+            let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
             let raw = self
                 .peer_client()
                 .call_rpc(&next_ep, hdr, sealed_payload)
@@ -2657,6 +2717,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 && let Ok(next_ep) = self.target_endpoint(next_tid)
             {
                 self.rollback_whole_chain_from_head(
+                    next_tid,
                     &next_ep,
                     req.chain_id,
                     req.chain_epoch,
@@ -2779,7 +2840,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
             let inner = Bytes::from(zulufs_common::encode_compact(&fwd)?);
-            let (hdr, fwd_payload) = self.seal_storage_peer_frame(hdr, inner);
+            let (hdr, fwd_payload) = self.seal_storage_peer_frame(next_tid, hdr, inner);
             let raw = match self
                 .peer_client()
                 .call_rpc(&next_ep, hdr, fwd_payload)
@@ -2795,6 +2856,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     | e @ ZulufsError::ChunkNotFound(_),
                 ) => {
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -2924,11 +2986,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let payload = self.peel_storage_peer_auth(ctx, payload)?;
+        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
         let req: CraqForwardTruncateReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(
+            sender,
+            &members,
+            tail_learner,
+            my_tid,
+            "CraqForwardTruncate",
+        )?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
@@ -3127,7 +3196,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
-        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let next_tid = members[pos + 1];
+        let next_ep = self.target_endpoint(next_tid)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardTruncate as u16,
             0,
@@ -3138,7 +3208,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let (hdr, sealed_payload) = self.seal_storage_peer_frame(hdr, payload);
+        let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
         let raw = match self
             .peer_client()
             .call_rpc(&next_ep, hdr, sealed_payload)
@@ -3208,7 +3278,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let (hdr, sealed_payload) = self.seal_storage_peer_frame(hdr, Bytes::from(payload));
+        let (hdr, sealed_payload) =
+            self.seal_storage_peer_frame(learner_tid, hdr, Bytes::from(payload));
         if !matches!(
             tokio::time::timeout(
                 TAIL_LEARNER_CB_TIMEOUT,
@@ -3275,6 +3346,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 && let Ok(next_ep) = self.target_endpoint(next_tid)
             {
                 self.rollback_whole_chain_from_head(
+                    next_tid,
                     &next_ep,
                     req.chain_id,
                     req.chain_epoch,
@@ -3384,7 +3456,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
             let inner = Bytes::from(zulufs_common::encode_compact(&fwd)?);
-            let (hdr, fwd_payload) = self.seal_storage_peer_frame(hdr, inner);
+            let (hdr, fwd_payload) = self.seal_storage_peer_frame(next_tid, hdr, inner);
             let raw = match self
                 .peer_client()
                 .call_rpc(&next_ep, hdr, fwd_payload)
@@ -3400,6 +3472,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     | e @ ZulufsError::ChunkNotFound(_),
                 ) => {
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -3537,11 +3610,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let payload = self.peel_storage_peer_auth(ctx, payload)?;
+        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
         let req: CraqForwardDeleteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(
+            sender,
+            &members,
+            tail_learner,
+            my_tid,
+            "CraqForwardDelete",
+        )?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
@@ -3663,7 +3743,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
-        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let next_tid = members[pos + 1];
+        let next_ep = self.target_endpoint(next_tid)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardDelete as u16,
             0,
@@ -3674,7 +3755,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let (hdr, sealed_payload) = self.seal_storage_peer_frame(hdr, payload);
+        let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
         let raw = match self
             .peer_client()
             .call_rpc(&next_ep, hdr, sealed_payload)
@@ -3744,7 +3825,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let (hdr, sealed_payload) = self.seal_storage_peer_frame(hdr, Bytes::from(payload));
+        let (hdr, sealed_payload) =
+            self.seal_storage_peer_frame(learner_tid, hdr, Bytes::from(payload));
         if !matches!(
             tokio::time::timeout(
                 TAIL_LEARNER_CB_TIMEOUT,

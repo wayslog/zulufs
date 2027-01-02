@@ -502,6 +502,19 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     attr.nlink = attr.nlink.saturating_sub(1);
     attr.ctime_ns = now_ns;
     if attr.nlink == 0 {
+        if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+            match load_inode_write_cap_freeze(kv, cfs, attr.inode_id).await? {
+                Some(exp_ms) if ts_ms < exp_ms => {
+                    clear_inode_write_cap_freeze(cfs, batch, attr.inode_id);
+                }
+                _ => {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "WRITE_CAP_REVOKE_REQUIRED:{}",
+                        attr.inode_id.as_raw()
+                    )));
+                }
+            }
+        }
         let qroot = attr.quota_root_ino.take();
         fsm.stage_inode(cfs, batch, &attr)?;
         retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
@@ -1607,6 +1620,19 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     changed = true;
                 }
                 if attr.nlink == 0 && !open_st.has_any_open() {
+                    if cur_qr > 0 || req.write {
+                        match load_inode_write_cap_freeze(kv, cfs, req.inode_id).await? {
+                            Some(exp_ms) if ts_ms < exp_ms => {
+                                clear_inode_write_cap_freeze(cfs, batch, req.inode_id);
+                            }
+                            _ => {
+                                return Err(ZulufsError::StaleHandle(format!(
+                                    "WRITE_CAP_REVOKE_REQUIRED:{}",
+                                    req.inode_id.as_raw()
+                                )));
+                            }
+                        }
+                    }
                     if cur_qr > 0 {
                         stage_inode_quota_reserved_bytes(cfs, batch, req.inode_id, 0);
                     }
@@ -1627,6 +1653,20 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     if req.write && prev_writers > 0 && cur_writers == 0 {
                         // Normal close trim of over-reserved watermark + second data_generation bump!
                         let kept = aligned_chunks_ceil(attr.size);
+                        let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
+                        if cur_qr > 0 || has_over {
+                            match load_inode_write_cap_freeze(kv, cfs, req.inode_id).await? {
+                                Some(exp_ms) if ts_ms < exp_ms => {
+                                    clear_inode_write_cap_freeze(cfs, batch, req.inode_id);
+                                }
+                                _ => {
+                                    return Err(ZulufsError::StaleHandle(format!(
+                                        "WRITE_CAP_REVOKE_REQUIRED:{}",
+                                        req.inode_id.as_raw()
+                                    )));
+                                }
+                            }
+                        }
                         let refunding_quota = cur_qr > 0 && attr.quota_root_ino.is_some();
                         let needs_tail_trim =
                             open_st.crashed_writer_pending_trim || refunding_quota;
@@ -1752,10 +1792,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 0,
                             )
                             .await?;
-                            if attr.quota_root_ino.is_some() {
-                                let _ =
-                                    bump_inode_write_cap_gen(kv, cfs, batch, req.inode_id).await?;
-                            }
                         }
                         attr.data_generation = attr.data_generation.saturating_add(1);
                         changed = true;
@@ -2503,12 +2539,26 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
                 if let Some(mut attr) = fsm.load_inode(kv, cfs, *ino).await? {
                     if attr.nlink == 0 && !open_st.has_any_open() {
+                        let freeze_exp = load_inode_write_cap_freeze(kv, cfs, *ino).await?;
+                        let was_frozen = freeze_exp.is_some_and(|exp_ms| ts_ms < exp_ms);
+                        if freeze_exp.is_some() {
+                            clear_inode_write_cap_freeze(cfs, batch, *ino);
+                        }
+                        let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
                         stage_inode_quota_reserved_bytes(cfs, batch, *ino, 0);
+                        if !was_frozen && (had_writer || cur_qr > 0) {
+                            let _ = bump_inode_write_cap_gen(kv, cfs, batch, *ino).await?;
+                        }
                         // Unlinked OrphanInode whose final handle just expired: pass the untrimmed
                         // `attr` straight to `GraveyardInode` so all allocated chunks and
                         // `historical_chains` tombstones are reclaimed in one unified pass!
                         enqueue_graveyard(cfs, batch, &attr)?;
                     } else if had_writer && remaining_writers == 0 {
+                        let freeze_exp = load_inode_write_cap_freeze(kv, cfs, *ino).await?;
+                        let was_frozen = freeze_exp.is_some_and(|exp_ms| ts_ms < exp_ms);
+                        if freeze_exp.is_some() {
+                            clear_inode_write_cap_freeze(cfs, batch, *ino);
+                        }
                         let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
                         if cur_qr > 0 {
                             let _ = release_inode_quota_reservation_cached(
@@ -2525,6 +2575,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             )
                             .await?;
                             counters_dirty = true;
+                        }
+                        if !was_frozen && (cur_qr > 0 || attr.quota_root_ino.is_some()) {
+                            let _ = bump_inode_write_cap_gen(kv, cfs, batch, *ino).await?;
                         }
                         let kept = aligned_chunks_ceil(attr.size);
                         let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
@@ -2608,6 +2661,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         }
                         fsm.stage_inode(cfs, batch, &attr)?;
                     } else if had_writer && remaining_writers > 0 {
+                        let freeze_exp = load_inode_write_cap_freeze(kv, cfs, *ino).await?;
+                        if freeze_exp.is_some() {
+                            clear_inode_write_cap_freeze(cfs, batch, *ino);
+                        }
                         open_st.crashed_writer_pending_trim = true;
                         fsm.stage_open_state(cfs, batch, *ino, &open_st)?;
                     }
@@ -2629,6 +2686,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"R/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key3(b"KB/", inode_id));
+                clear_inode_write_cap_freeze(cfs, batch, inode_id);
                 let cr_prefix = encode_pending_chunk_redirect_inode_prefix(inode_id);
                 for (cr_k, _) in kv.scan_prefix(cfs.state_cf, &cr_prefix).await? {
                     batch.delete(cfs.state_cf, &cr_k);

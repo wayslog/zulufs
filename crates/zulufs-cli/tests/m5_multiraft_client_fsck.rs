@@ -218,7 +218,8 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
         inline_data: Some(data),
         rma_window: None,
     };
-    let cap_key = zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
+    let cap_key =
+        zulufs_common::derive_write_cap_signing_seed(&zulufs_common::default_node_auth_secret());
     let cap = zulufs_common::WriteCapToken::sign(
         &cap_key,
         orphan_ino,

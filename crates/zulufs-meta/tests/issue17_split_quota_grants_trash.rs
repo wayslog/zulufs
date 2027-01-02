@@ -36379,7 +36379,7 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
         CommitWriteBarrierReq, ControlAuthRole, CreateReq, GetDirQuotaReq, GetWriteCapKeyReq,
         GetattrReq, MkdirReq, ReserveChunksV2Req, RpcOpCode, SetDirQuotaReq,
         WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError, current_wall_ms,
-        default_node_auth_secret, derive_write_cap_key, seal_authenticated_payload,
+        default_node_auth_secret, derive_write_cap_verifying_key, seal_authenticated_payload,
     };
     use zulufs_meta::namespace::types::DeferredReclaimTask;
     use zulufs_transport::TcpTransport;
@@ -36388,7 +36388,7 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
     let chunk_b = CHUNK_SIZE_BYTES as u64;
     let kib = 1024u64;
-    let cap_key = derive_write_cap_key(&default_node_auth_secret());
+    let cap_key = derive_write_cap_verifying_key(&default_node_auth_secret());
 
     let q_dir = s0
         .mkdir(MkdirReq {
@@ -36756,17 +36756,18 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         GetPeerAuthKeyReq, GetPeerAuthKeyResp, HostId, MkdirReq, RackId, RegisterTargetReq,
         RenameReq, ReserveChunksV2Req, RpcOpCode, SealAndAtomicRenameReq, SetDirQuotaReq, TargetId,
         WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError, current_wall_ms,
-        default_node_auth_secret, derive_storage_peer_key, derive_target_node_key,
-        derive_write_cap_key, mask_storage_peer_key_for_target, open_authenticated_response,
-        seal_authenticated_payload, seal_authenticated_payload_with_nonce,
+        default_node_auth_secret, derive_meta_storage_verifying_key, derive_target_node_key,
+        derive_target_peer_verifying_key, derive_write_cap_verifying_key,
+        mask_storage_peer_key_for_target, open_authenticated_response, seal_authenticated_payload,
+        seal_authenticated_payload_with_nonce,
     };
     use zulufs_transport::TcpTransport;
 
     let srv = start_manual_sweep_meta(&[0], 0, 0).await;
     let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
     let node_secret = default_node_auth_secret();
-    let cap_key = derive_write_cap_key(&node_secret);
-    let peer_key = derive_storage_peer_key(&node_secret);
+    let cap_key = derive_write_cap_verifying_key(&node_secret);
+    let peer_key = derive_meta_storage_verifying_key(&node_secret);
     let kib = 1024u64;
 
     // Register target 1 backed by a minimal StoragePeer-authenticated mock listener so fail-closed
@@ -36778,7 +36779,8 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     let revokes_received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let revokes_clone = std::sync::Arc::clone(&revokes_received);
     struct MockRevokeHandler {
-        peer_key: [u8; 32],
+        meta_vk: [u8; 32],
+        dest_tid: TargetId,
         count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl zulufs_transport::RpcHandler for MockRevokeHandler {
@@ -36789,7 +36791,8 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
         > {
-            let peer_key = self.peer_key;
+            let meta_vk = self.meta_vk;
+            let dest_tid = self.dest_tid;
             let count = std::sync::Arc::clone(&self.count);
             Box::pin(async move {
                 assert_eq!(
@@ -36797,18 +36800,21 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
                     Some(RpcOpCode::StorageRevokeWriteCap)
                 );
                 assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
-                let (_role, _ts, _nonce, _inner) =
-                    zulufs_common::open_authenticated_payload_with_meta(
-                        &payload,
-                        ctx.header.op_code,
-                        ctx.header.auth_context(),
-                        current_wall_ms(),
-                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
-                        |role, _| match role {
-                            ControlAuthRole::StoragePeer => Ok(peer_key),
-                            _ => Err(ZulufsError::PermissionDenied("wrong role".into())),
-                        },
-                    )?;
+                let (sender, _ts, _nonce, _inner) = zulufs_common::open_storage_peer_payload(
+                    &payload,
+                    ctx.header.op_code,
+                    ctx.header.auth_context(),
+                    dest_tid,
+                    current_wall_ms(),
+                    zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                    |s| match s {
+                        zulufs_common::StoragePeerSender::Meta => Ok(meta_vk),
+                        other => Err(ZulufsError::PermissionDenied(format!(
+                            "expected Meta sender, got {other:?}"
+                        ))),
+                    },
+                )?;
+                assert_eq!(sender, zulufs_common::StoragePeerSender::Meta);
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 zulufs_common::encode_compact_bytes(&zulufs_common::StorageRevokeWriteCapResp {
                     applied: true,
@@ -36820,7 +36826,8 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         .bind_and_serve(
             "127.0.0.1:0",
             std::sync::Arc::new(MockRevokeHandler {
-                peer_key,
+                meta_vk: peer_key,
+                dest_tid: tid,
                 count: revokes_clone,
             }),
             None,
@@ -36970,7 +36977,8 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ZulufsError::PermissionDenied(_)
     ));
 
-    // TargetNode succeeds on PlacementGetPeerAuthKey and unmasks exact storage_peer_key.
+    // TargetNode succeeds on PlacementGetPeerAuthKey and unmasks exact Meta Ed25519 verifying key
+    // plus per-target peer verifying keys.
     let target_key = derive_target_node_key(&node_secret, tid, host_id, rack_id, &target_ep);
     let req_nonce = [0x19u8; 16];
     let tn_hdr = WireFrameHeader::new(
@@ -37016,6 +37024,12 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         &peer_resp.masked_storage_peer_key,
     );
     assert_eq!(unmasked, peer_key);
+    assert!(
+        peer_resp
+            .peer_verifying_keys
+            .contains(&(tid, derive_target_peer_verifying_key(&target_key))),
+        "PlacementGetPeerAuthKey must include target 1 peer Ed25519 verifying key"
+    );
 
     // Prepare unquoted src dir and quoted dst dir.
     let q_dir = s0
@@ -37208,15 +37222,16 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
 async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_failure() {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use zulufs_common::{
-        AcquireQuotaGrantReq, ControlAuthRole, MkdirReq, RecallQuotaGrantReq, RegisterTargetReq,
-        RpcOpCode, SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId,
+        AcquireQuotaGrantReq, MkdirReq, RecallQuotaGrantReq, RegisterTargetReq, RpcOpCode,
+        SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId,
         WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError, current_wall_ms, default_node_auth_secret,
-        derive_storage_peer_key,
+        derive_meta_storage_verifying_key,
     };
     use zulufs_transport::TcpTransport;
 
     struct ToggleRevokeHandler {
-        peer_key: [u8; 32],
+        meta_vk: [u8; 32],
+        dest_tid: TargetId,
         fail_next: Arc<AtomicBool>,
         ok_count: Arc<AtomicUsize>,
         last_epoch: Arc<AtomicU64>,
@@ -37229,7 +37244,8 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
         > {
-            let peer_key = self.peer_key;
+            let meta_vk = self.meta_vk;
+            let dest_tid = self.dest_tid;
             let fail_next = Arc::clone(&self.fail_next);
             let ok_count = Arc::clone(&self.ok_count);
             let last_epoch = Arc::clone(&self.last_epoch);
@@ -37240,18 +37256,20 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
                     ));
                 }
                 assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
-                let (_role, _ts, _nonce, inner) =
-                    zulufs_common::open_authenticated_payload_with_meta(
-                        &payload,
-                        ctx.header.op_code,
-                        ctx.header.auth_context(),
-                        current_wall_ms(),
-                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
-                        |role, _| match role {
-                            ControlAuthRole::StoragePeer => Ok(peer_key),
-                            _ => Err(ZulufsError::PermissionDenied("wrong role".into())),
-                        },
-                    )?;
+                let (_sender, _ts, _nonce, inner) = zulufs_common::open_storage_peer_payload(
+                    &payload,
+                    ctx.header.op_code,
+                    ctx.header.auth_context(),
+                    dest_tid,
+                    current_wall_ms(),
+                    zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                    |s| match s {
+                        zulufs_common::StoragePeerSender::Meta => Ok(meta_vk),
+                        other => Err(ZulufsError::PermissionDenied(format!(
+                            "expected Meta sender, got {other:?}"
+                        ))),
+                    },
+                )?;
                 let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
                 if let Some(ep) = req.min_shard_cap_epoch {
                     last_epoch.store(ep, Ordering::Release);
@@ -37265,7 +37283,7 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
     let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
     let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
     let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
-    let peer_key = derive_storage_peer_key(&default_node_auth_secret());
+    let meta_vk = derive_meta_storage_verifying_key(&default_node_auth_secret());
     let fail_next = Arc::new(AtomicBool::new(false));
     let ok_count = Arc::new(AtomicUsize::new(0));
     let last_epoch = Arc::new(AtomicU64::new(0));
@@ -37274,7 +37292,8 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
         .bind_and_serve(
             "127.0.0.1:0",
             Arc::new(ToggleRevokeHandler {
-                peer_key,
+                meta_vk,
+                dest_tid: TargetId(1),
                 fail_next: Arc::clone(&fail_next),
                 ok_count: Arc::clone(&ok_count),
                 last_epoch: Arc::clone(&last_epoch),
@@ -37392,14 +37411,15 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
 async fn cycle32_set_dir_quota_pushes_home_epoch_even_on_remote_sync_failure() {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use zulufs_common::{
-        AcquireQuotaGrantReq, ControlAuthRole, MkdirReq, PlacementRegisterShardReq,
-        RegisterTargetReq, SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp,
-        TargetId, current_wall_ms, default_node_auth_secret, derive_storage_peer_key,
+        AcquireQuotaGrantReq, MkdirReq, PlacementRegisterShardReq, RegisterTargetReq,
+        SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId,
+        current_wall_ms, default_node_auth_secret, derive_meta_storage_verifying_key,
     };
     use zulufs_transport::TcpTransport;
 
     struct RecordingRevokeHandler {
-        peer_key: [u8; 32],
+        meta_vk: [u8; 32],
+        dest_tid: TargetId,
         count: Arc<AtomicUsize>,
         max_s0_epoch: Arc<AtomicU64>,
     }
@@ -37411,24 +37431,25 @@ async fn cycle32_set_dir_quota_pushes_home_epoch_even_on_remote_sync_failure() {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
         > {
-            let peer_key = self.peer_key;
+            let meta_vk = self.meta_vk;
+            let dest_tid = self.dest_tid;
             let count = Arc::clone(&self.count);
             let max_s0_epoch = Arc::clone(&self.max_s0_epoch);
             Box::pin(async move {
-                let (_role, _ts, _nonce, inner) =
-                    zulufs_common::open_authenticated_payload_with_meta(
-                        &payload,
-                        ctx.header.op_code,
-                        ctx.header.auth_context(),
-                        current_wall_ms(),
-                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
-                        |role, _| match role {
-                            ControlAuthRole::StoragePeer => Ok(peer_key),
-                            _ => Err(zulufs_common::ZulufsError::PermissionDenied(
-                                "wrong role".into(),
-                            )),
-                        },
-                    )?;
+                let (_sender, _ts, _nonce, inner) = zulufs_common::open_storage_peer_payload(
+                    &payload,
+                    ctx.header.op_code,
+                    ctx.header.auth_context(),
+                    dest_tid,
+                    current_wall_ms(),
+                    zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                    |s| match s {
+                        zulufs_common::StoragePeerSender::Meta => Ok(meta_vk),
+                        other => Err(zulufs_common::ZulufsError::PermissionDenied(format!(
+                            "expected Meta sender, got {other:?}"
+                        ))),
+                    },
+                )?;
                 let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
                 if req.shard_id == HomeShardId(0)
                     && let Some(ep) = req.min_shard_cap_epoch
@@ -37485,7 +37506,8 @@ async fn cycle32_set_dir_quota_pushes_home_epoch_even_on_remote_sync_failure() {
         .bind_and_serve(
             "127.0.0.1:0",
             Arc::new(RecordingRevokeHandler {
-                peer_key: derive_storage_peer_key(&default_node_auth_secret()),
+                meta_vk: derive_meta_storage_verifying_key(&default_node_auth_secret()),
+                dest_tid: TargetId(1),
                 count: Arc::clone(&count),
                 max_s0_epoch: Arc::clone(&max_s0_epoch),
             }),
@@ -37813,6 +37835,301 @@ async fn cycle32_push_write_cap_revoke_tolerates_unknown_storage_opcode() {
     .await
     .expect(
         "set_dir_quota must tolerate pre-0x0532 unknown storage op_code during rolling upgrade",
+    );
+
+    target_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle36_expire_client_session_fails_closed_before_refund_when_revoke_delivery_fails() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use zulufs_common::{
+        GetDirQuotaReq, MkdirReq, RegisterTargetReq, ReserveChunksV2Req, SetDirQuotaReq,
+        StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        ZulufsError, current_wall_ms, default_node_auth_secret, derive_meta_storage_verifying_key,
+    };
+    use zulufs_meta::namespace::types::{
+        InodeOpenState, PREFIX_INODE_WRITE_CAP_FREEZE, encode_ino_key, encode_ino_key3,
+    };
+    use zulufs_transport::TcpTransport;
+
+    struct InspectingRevokeHandler {
+        meta_vk: [u8; 32],
+        dest_tid: TargetId,
+        fail_revoke: Arc<AtomicBool>,
+        kb_at_revoke: Arc<AtomicU64>,
+        revoked_gen: Arc<AtomicU64>,
+        kv: Arc<MemoryEngine>,
+        state_cf: zulufs_kv::CfId,
+        target_ino: InodeId,
+    }
+    impl zulufs_transport::RpcHandler for InspectingRevokeHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            let meta_vk = self.meta_vk;
+            let dest_tid = self.dest_tid;
+            let fail_revoke = Arc::clone(&self.fail_revoke);
+            let kb_at_revoke = Arc::clone(&self.kb_at_revoke);
+            let revoked_gen = Arc::clone(&self.revoked_gen);
+            let kv = Arc::clone(&self.kv);
+            let state_cf = self.state_cf;
+            let target_ino = self.target_ino;
+            Box::pin(async move {
+                if fail_revoke.load(Ordering::Acquire) {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected revoke outage during session expiry".into(),
+                    ));
+                }
+                assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
+                let (_sender, _ts, _nonce, inner) = zulufs_common::open_storage_peer_payload(
+                    &payload,
+                    ctx.header.op_code,
+                    ctx.header.auth_context(),
+                    dest_tid,
+                    current_wall_ms(),
+                    zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                    |s| match s {
+                        zulufs_common::StoragePeerSender::Meta => Ok(meta_vk),
+                        other => Err(ZulufsError::PermissionDenied(format!(
+                            "expected Meta sender, got {other:?}"
+                        ))),
+                    },
+                )?;
+                let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
+                if let Some((ino, cap_gen)) = req.inode_min_cap_gen
+                    && ino == target_ino
+                {
+                    let kb = kv
+                        .get(state_cf, &encode_ino_key3(b"KB/", ino))
+                        .await?
+                        .map_or(0, |b| u64::from_be_bytes(b[..8].try_into().unwrap()));
+                    kb_at_revoke.store(kb, Ordering::Release);
+                    revoked_gen.store(cap_gen, Ordering::Release);
+                }
+                zulufs_common::encode_compact_bytes(&StorageRevokeWriteCapResp { applied: true })
+            })
+        }
+    }
+
+    let kv = Arc::new(MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(0)],
+            host_placement: true,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 350,
+                split_threshold: 65_536,
+                trash_retention_ms: 0,
+            },
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 40,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::clone(&kv),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv.placement().is_leader() && srv.namespace_shard(HomeShardId(0)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c36_exp_fc".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+
+    let sess_id = 36_001u64;
+    let f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "held.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: sess_id,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    let kb_key = encode_ino_key3(b"KB/", f.inode_id);
+    let cf_key = encode_ino_key3(PREFIX_INODE_WRITE_CAP_FREEZE, f.inode_id);
+    async fn read_kb(
+        s0: &Arc<zulufs_meta::namespace::NamespaceService<MemoryEngine>>,
+        kb_key: &[u8],
+    ) -> u64 {
+        s0.kv()
+            .get(s0.cfs().state_cf, kb_key)
+            .await
+            .unwrap()
+            .map_or(0, |b| u64::from_be_bytes(b[..8].try_into().unwrap()))
+    }
+    let initial_kb = read_kb(s0, &kb_key).await;
+    assert!(
+        initial_kb > 0,
+        "expected KB/ reservation > 0 after reserve_chunks_v2"
+    );
+
+    let fail_revoke = Arc::new(AtomicBool::new(true));
+    let kb_at_revoke = Arc::new(AtomicU64::new(0));
+    let revoked_gen = Arc::new(AtomicU64::new(0));
+    let target_tcp = TcpTransport::new();
+    let target_ep = target_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(InspectingRevokeHandler {
+                meta_vk: derive_meta_storage_verifying_key(&default_node_auth_secret()),
+                dest_tid: TargetId(1),
+                fail_revoke: Arc::clone(&fail_revoke),
+                kb_at_revoke: Arc::clone(&kb_at_revoke),
+                revoked_gen: Arc::clone(&revoked_gen),
+                kv: Arc::clone(&kv),
+                state_cf: s0.cfs().state_cf,
+                target_ino: f.inode_id,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: zulufs_common::HostId(1),
+            rack_id: zulufs_common::RackId(1),
+            endpoint: target_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    // Advance past session_grace_ms (350 ms) while StorageRevokeWriteCap fails.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let swept_fail = s0.sweep_expired_sessions_once().await.unwrap();
+    assert_eq!(
+        swept_fail, 0,
+        "sweep_expired_sessions_once must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert_eq!(
+        read_kb(s0, &kb_key).await,
+        initial_kb,
+        "KB/ must stay held on revoke failure"
+    );
+    assert!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_dir })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes
+            > 0,
+        "quota used_bytes must remain held when revoke fails"
+    );
+    let raw_open = s0
+        .kv()
+        .get(s0.cfs().state_cf, &encode_ino_key(b"O/", f.inode_id))
+        .await
+        .unwrap()
+        .expect("O/ open state must still exist when revoke fails");
+    let open_st: InodeOpenState = zulufs_common::decode_compact(&raw_open).unwrap();
+    assert!(
+        open_st.writer_handles.contains_key(&sess_id),
+        "session writer handle must not be evicted when revoke fails"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &cf_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "CF/ freeze marker must be cleaned up on failed session expiry"
+    );
+
+    // Allow StorageRevokeWriteCap to succeed and retry sweep.
+    fail_revoke.store(false, Ordering::Release);
+    let swept_ok = s0.sweep_expired_sessions_once().await.unwrap();
+    assert_eq!(
+        swept_ok, 1,
+        "retry sweep must expire session once revoke succeeds"
+    );
+    assert!(
+        revoked_gen.load(Ordering::Acquire) >= 1,
+        "StorageRevokeWriteCap must carry bumped inode cap_gen"
+    );
+    assert_eq!(
+        kb_at_revoke.load(Ordering::Acquire),
+        initial_kb,
+        "StorageRevokeWriteCap must be delivered BEFORE KB/ reservation is refunded"
+    );
+    assert_eq!(
+        read_kb(s0, &kb_key).await,
+        0,
+        "KB/ must be refunded after revoke succeeds"
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_dir })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &cf_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "CF/ freeze marker must be cleared after session expiry commits"
     );
 
     target_tcp.shutdown();

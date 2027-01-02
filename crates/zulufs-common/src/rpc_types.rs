@@ -2796,11 +2796,14 @@ pub struct GetPeerAuthKeyReq {
     pub mask_nonce: [u8; 16],
 }
 
-/// XOR-masked storage-peer authentication key and shard revocation epoch snapshot (`0x0228`).
+/// XOR-masked Meta verifying key, shard revocation epoch snapshot, and per-target Ed25519
+/// verifying keys (`0x0228`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetPeerAuthKeyResp {
     pub masked_storage_peer_key: [u8; 32],
     pub shard_cap_epochs: Vec<(HomeShardId, u64)>,
+    #[serde(default)]
+    pub peer_verifying_keys: Vec<(TargetId, [u8; 32])>,
 }
 
 /// Meta-to-storage `StoragePeer`-authenticated write-capability revocation push (`0x0532`).

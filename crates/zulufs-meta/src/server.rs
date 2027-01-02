@@ -270,6 +270,12 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             gid_to_shard,
             default_shard,
             auth: config.auth.clone(),
+            write_cap_verifying_key: zulufs_common::derive_write_cap_verifying_key(
+                &config.auth.node_secret,
+            ),
+            meta_storage_verifying_key: zulufs_common::derive_meta_storage_verifying_key(
+                &config.auth.node_secret,
+            ),
             dedup: Arc::new(RpcDedupCache::new(4096)),
             ns_cluster_nonces: parking_lot::Mutex::new(NsClusterNonceCache::new(
                 MAX_NS_CLUSTER_AUTH_NONCES,
@@ -619,6 +625,8 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     gid_to_shard: BTreeMap<u32, HomeShardId>,
     default_shard: HomeShardId,
     auth: MetaAuthConfig,
+    write_cap_verifying_key: [u8; 32],
+    meta_storage_verifying_key: [u8; 32],
     dedup: Arc<RpcDedupCache>,
     ns_cluster_nonces: parking_lot::Mutex<NsClusterNonceCache>,
 }
@@ -1320,14 +1328,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     )
                     .await?;
                 let mut target_key = self.resolve_registered_target_key(req.target_id)?;
-                let mut write_cap_key = zulufs_common::derive_write_cap_key(&self.auth.node_secret);
                 let masked_write_cap_key = zulufs_common::mask_write_cap_key_for_target(
                     &target_key,
                     &req.mask_nonce,
-                    &write_cap_key,
+                    &self.write_cap_verifying_key,
                 );
                 target_key.fill(0);
-                write_cap_key.fill(0);
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 encode_ok(&zulufs_common::GetWriteCapKeyResp {
                     masked_write_cap_key,
@@ -1349,15 +1355,31 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     )
                     .await?;
                 let mut target_key = self.resolve_registered_target_key(req.target_id)?;
-                let mut storage_peer_key =
-                    zulufs_common::derive_storage_peer_key(&self.auth.node_secret);
                 let masked_storage_peer_key = zulufs_common::mask_storage_peer_key_for_target(
                     &target_key,
                     &req.mask_nonce,
-                    &storage_peer_key,
+                    &self.meta_storage_verifying_key,
                 );
                 target_key.fill(0);
-                storage_peer_key.fill(0);
+                let chain_table = self.placement.fsm().snapshot_chain_table().0;
+                let mut peer_verifying_keys = Vec::with_capacity(chain_table.targets.len());
+                for (&tid, info) in &chain_table.targets {
+                    if tid == TargetId(0)
+                        || info.state == zulufs_common::TargetState::EvictedRebuilding
+                    {
+                        continue;
+                    }
+                    let mut tk = zulufs_common::derive_target_node_key(
+                        &self.auth.node_secret,
+                        info.target_id,
+                        info.host_id,
+                        info.rack_id,
+                        &info.endpoint,
+                    );
+                    let vk = zulufs_common::derive_target_peer_verifying_key(&tk);
+                    tk.fill(0);
+                    peer_verifying_keys.push((tid, vk));
+                }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 let shard_map = self.placement.get_shard_map().await?;
                 let mut all_shards: std::collections::BTreeSet<HomeShardId> =
@@ -1425,6 +1447,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 encode_ok(&zulufs_common::GetPeerAuthKeyResp {
                     masked_storage_peer_key,
                     shard_cap_epochs,
+                    peer_verifying_keys,
                 })
             }
             RpcOpCode::PlacementGetChainTable => encode_ok(
