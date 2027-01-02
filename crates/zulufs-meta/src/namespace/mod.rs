@@ -176,6 +176,9 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// Unexpired per-inode `(min_cap_gen, retention_until_ms)` revocations rehydrated onto fresh
     /// storage targets during `PlacementGetPeerAuthKey`.
     recent_inode_revocations: parking_lot::Mutex<HashMap<InodeId, (u64, u64)>>,
+    /// `(raft_current_term, fsm_reload_gen)` at which durable `b"CG/"` revocation floors were last
+    /// hydrated into `recent_inode_revocations`, preventing repeated full-prefix scans per RPC.
+    revocation_cache_hydrated_key: parking_lot::Mutex<Option<(u64, u64)>>,
     /// Bounds concurrent cross-shard fan-out inside unauthenticated `NsGetDirQuota` queries.
     quota_query_fanout_sem: Arc<tokio::sync::Semaphore>,
     /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
@@ -450,6 +453,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             ),
             redirect_supersede_windows: parking_lot::Mutex::new(HashMap::new()),
             recent_inode_revocations: parking_lot::Mutex::new(HashMap::new()),
+            revocation_cache_hydrated_key: parking_lot::Mutex::new(None),
             quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
@@ -5002,50 +5006,53 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> zulufs_common::Result<(u64, Vec<(InodeId, u64, u64)>)> {
         let epoch = self.current_shard_write_cap_epoch().await?;
         let now_ms = now_wall_ms();
-        let mut merged: std::collections::BTreeMap<InodeId, (u64, u64)> =
-            std::collections::BTreeMap::new();
-        {
+        let cur_term = self.raft.metrics().borrow().current_term;
+        let cur_reload = self.fsm.reload_gen.load(Ordering::Acquire);
+        let needs_hydrate =
+            *self.revocation_cache_hydrated_key.lock() != Some((cur_term, cur_reload));
+        if needs_hydrate {
+            // Hydrate unexpired durable `b"CG/"` revocation floors once per leader term / snapshot
+            // reload so repeated `PlacementGetPeerAuthKey` calls never re-scan RocksDB.
+            let legacy_retention_until_ms =
+                now_ms.saturating_add(m5_enterprise::INODE_WRITE_CAP_REVOKE_RETENTION_MS);
+            let rows = self
+                .kv
+                .scan_prefix(self.cfs.state_cf, PREFIX_INODE_WRITE_CAP_GEN)
+                .await?;
             let mut map = self.recent_inode_revocations.lock();
             map.retain(|_, (_, exp)| *exp > now_ms);
-            for (&ino, &(cap_gen, exp)) in map.iter() {
-                if cap_gen > 0 {
-                    merged.insert(ino, (cap_gen, exp));
+            for (k, v) in rows {
+                if k.len() == 11
+                    && let Some((cap_gen, exp_opt)) =
+                        m5_enterprise::decode_inode_write_cap_gen_record(&v)
+                    && cap_gen > 0
+                {
+                    let exp_ms = match exp_opt {
+                        Some(exp) if exp <= now_ms => continue,
+                        Some(exp) => exp,
+                        None => legacy_retention_until_ms,
+                    };
+                    let ino =
+                        InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
+                    map.entry(ino)
+                        .and_modify(|(cur_gen, cur_exp)| {
+                            *cur_gen = (*cur_gen).max(cap_gen);
+                            *cur_exp = (*cur_exp).max(exp_ms);
+                        })
+                        .or_insert((cap_gen, exp_ms));
                 }
             }
+            drop(map);
+            *self.revocation_cache_hydrated_key.lock() = Some((cur_term, cur_reload));
         }
-        // Always merge all unexpired durable `b"CG/"` revocation floors so post-failover revokes
-        // never suppress pre-failover floors and large clusters never truncate active revocations.
-        let legacy_retention_until_ms =
-            now_ms.saturating_add(m5_enterprise::INODE_WRITE_CAP_REVOKE_RETENTION_MS);
-        for (k, v) in self
-            .kv
-            .scan_prefix(self.cfs.state_cf, PREFIX_INODE_WRITE_CAP_GEN)
-            .await?
-        {
-            if k.len() == 11
-                && let Some((cap_gen, exp_opt)) =
-                    m5_enterprise::decode_inode_write_cap_gen_record(&v)
-                && cap_gen > 0
-            {
-                let exp_ms = match exp_opt {
-                    Some(exp) if exp <= now_ms => continue,
-                    Some(exp) => exp,
-                    None => legacy_retention_until_ms,
-                };
-                let ino = InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
-                merged
-                    .entry(ino)
-                    .and_modify(|(cur_gen, cur_exp)| {
-                        *cur_gen = (*cur_gen).max(cap_gen);
-                        *cur_exp = (*cur_exp).max(exp_ms);
-                    })
-                    .or_insert((cap_gen, exp_ms));
-            }
-        }
-        let floors = merged
-            .into_iter()
-            .map(|(ino, (cap_gen, exp_ms))| (ino, cap_gen, exp_ms))
-            .collect();
+        let floors = {
+            let mut map = self.recent_inode_revocations.lock();
+            map.retain(|_, (_, exp)| *exp > now_ms);
+            map.iter()
+                .filter(|(_, (cap_gen, _))| *cap_gen > 0)
+                .map(|(&ino, &(cap_gen, exp_ms))| (ino, cap_gen, exp_ms))
+                .collect()
+        };
         Ok((epoch, floors))
     }
 

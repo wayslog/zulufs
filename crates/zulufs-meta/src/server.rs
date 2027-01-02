@@ -280,6 +280,8 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             ns_cluster_nonces: parking_lot::Mutex::new(NsClusterNonceCache::new(
                 MAX_NS_CLUSTER_AUTH_NONCES,
             )),
+            peer_auth_key_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+            peer_auth_key_rate: parking_lot::Mutex::new(std::collections::HashMap::new()),
         });
         let endpoint = tcp.bind_and_serve(&config.bind_addr, handler, None).await?;
 
@@ -633,6 +635,9 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     meta_storage_verifying_key: [u8; 32],
     dedup: Arc<RpcDedupCache>,
     ns_cluster_nonces: parking_lot::Mutex<NsClusterNonceCache>,
+    peer_auth_key_sem: Arc<tokio::sync::Semaphore>,
+    peer_auth_key_rate:
+        parking_lot::Mutex<std::collections::HashMap<TargetId, (std::time::Instant, u32)>>,
 }
 
 struct VerifiedAuth {
@@ -1358,6 +1363,34 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         auth_nonce,
                     )
                     .await?;
+                const MAX_PEER_AUTH_KEY_PER_TARGET_PER_SEC: u32 = 4;
+                const PEER_AUTH_KEY_RATE_WINDOW: std::time::Duration =
+                    std::time::Duration::from_secs(1);
+                {
+                    let now = std::time::Instant::now();
+                    let mut rate = self.peer_auth_key_rate.lock();
+                    if rate.len() > 4096 {
+                        rate.retain(|_, (win_start, _)| {
+                            now.saturating_duration_since(*win_start) < PEER_AUTH_KEY_RATE_WINDOW
+                        });
+                    }
+                    let entry = rate.entry(req.target_id).or_insert((now, 0));
+                    if now.saturating_duration_since(entry.0) >= PEER_AUTH_KEY_RATE_WINDOW {
+                        *entry = (now, 1);
+                    } else if entry.1 >= MAX_PEER_AUTH_KEY_PER_TARGET_PER_SEC {
+                        return Err(ZulufsError::Busy(format!(
+                            "PlacementGetPeerAuthKey rate limit exceeded for {:?}; retry",
+                            req.target_id
+                        )));
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                }
+                let _peer_key_permit = self.peer_auth_key_sem.try_acquire().map_err(|_| {
+                    ZulufsError::Busy(
+                        "PlacementGetPeerAuthKey concurrency limit reached; retry".into(),
+                    )
+                })?;
                 let mut target_key = self.resolve_registered_target_key(req.target_id)?;
                 let masked_storage_peer_key = zulufs_common::mask_storage_peer_key_for_target(
                     &target_key,
