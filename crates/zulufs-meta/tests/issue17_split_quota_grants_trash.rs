@@ -33261,7 +33261,8 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
     )
     .expect("sealed admin response must verify");
     assert_eq!(resp_node, 1);
-    let dm_auth: zulufs_common::GetDirMetaResp = zulufs_common::decode_compact(inner_resp).unwrap();
+    let dm_auth: zulufs_common::GetDirMetaV1Resp =
+        zulufs_common::decode_compact(inner_resp).unwrap();
     assert_eq!(dm_auth.dir_meta.partitions.len(), 2);
 
     let replay_err = tcp

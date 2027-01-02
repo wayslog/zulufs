@@ -4003,19 +4003,55 @@ impl ZulufsClient {
         role: zulufs_common::ControlAuthRole,
         secret: &[u8; 32],
     ) -> Result<DirMeta> {
-        let resp: zulufs_common::GetDirMetaResp = self
+        let req = PreShardDirReq { dir_ino, shard_ids };
+        let dir_meta = match self
             .router
-            .call_meta_shard_authenticated(
+            .call_meta_shard_authenticated::<_, zulufs_common::GetDirMetaResp>(
                 dir_ino.home_shard(),
-                RpcOpCode::NsPreShardDir,
+                RpcOpCode::NsPreShardDirV2,
                 true,
                 role,
                 secret,
-                &PreShardDirReq { dir_ino, shard_ids },
+                &req,
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp.dir_meta,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsPreShardDir,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                v1.dir_meta.into()
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsPreShardDir,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                v1.dir_meta.into()
+            }
+            Err(other) => return Err(other),
+        };
         self.router.invalidate_dir_meta(dir_ino);
-        Ok(resp.dir_meta)
+        Ok(dir_meta)
     }
 
     pub async fn pre_shard_dir(
@@ -4040,20 +4076,62 @@ impl ZulufsClient {
         role: zulufs_common::ControlAuthRole,
         secret: &[u8; 32],
     ) -> Result<SplitDirSubrangeResp> {
-        let resp: SplitDirSubrangeResp = self
+        let req = SplitDirSubrangeReq {
+            dir_ino,
+            dest_shard,
+        };
+        let resp: SplitDirSubrangeResp = match self
             .router
-            .call_meta_shard_authenticated(
+            .call_meta_shard_authenticated::<_, SplitDirSubrangeResp>(
                 dir_ino.home_shard(),
-                RpcOpCode::NsSplitDirSubrange,
+                RpcOpCode::NsSplitDirSubrangeV2,
                 true,
                 role,
                 secret,
-                &SplitDirSubrangeReq {
-                    dir_ino,
-                    dest_shard,
-                },
+                &req,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::SplitDirSubrangeV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsSplitDirSubrange,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                SplitDirSubrangeResp {
+                    dir_meta: v1.dir_meta.into(),
+                    migrated_entries: v1.migrated_entries,
+                }
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::SplitDirSubrangeV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsSplitDirSubrange,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                SplitDirSubrangeResp {
+                    dir_meta: v1.dir_meta.into(),
+                    migrated_entries: v1.migrated_entries,
+                }
+            }
+            Err(other) => return Err(other),
+        };
         self.router.invalidate_dir_meta(dir_ino);
         Ok(resp)
     }
@@ -4308,6 +4386,15 @@ mod split_retry_tests {
                         })
                     }
                     Some(RpcOpCode::NsGetDirMeta) => {
+                        let dm = DirMeta::single_partition(
+                            InodeId::ROOT,
+                            DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetDirMetaV1Resp {
+                            dir_meta: zulufs_common::DirMetaV1::from(&dm),
+                        })
+                    }
+                    Some(RpcOpCode::NsGetDirMetaV2) => {
                         let dm = DirMeta::single_partition(
                             InodeId::ROOT,
                             DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),

@@ -111,6 +111,9 @@ pub enum RpcOpCode {
     NsReserveChunksV2 = 0x0343,
     NsGetWriteCapEpoch = 0x0344,
     NsAuthorizeChunkRedirect = 0x0345,
+    NsGetDirMetaV2 = 0x0346,
+    NsSplitDirSubrangeV2 = 0x0347,
+    NsPreShardDirV2 = 0x0348,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -242,6 +245,9 @@ impl RpcOpCode {
             0x0343 => Some(Self::NsReserveChunksV2),
             0x0344 => Some(Self::NsGetWriteCapEpoch),
             0x0345 => Some(Self::NsAuthorizeChunkRedirect),
+            0x0346 => Some(Self::NsGetDirMetaV2),
+            0x0347 => Some(Self::NsSplitDirSubrangeV2),
+            0x0348 => Some(Self::NsPreShardDirV2),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -608,6 +614,50 @@ pub struct DirMeta {
     /// Uncommitted multi-page destination partition header staged before `final_batch == true` so
     /// aborted multi-page transfers never mutate active `partitions` routing prematurely.
     pub staging_partition: Option<DirectoryPartitionRange>,
+}
+
+/// Wire-compatible V1 [`DirMeta`] layout preserved for legacy `NsGetDirMeta` (`0x0320`) and
+/// `NsSplitDirSubrange` (`0x0322`) responses during rolling upgrades (`ADR-0014`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirMetaV1 {
+    pub parent_ino: InodeId,
+    pub local_dentry_count: u64,
+    pub partitions: Vec<DirectoryPartitionRange>,
+    pub quota_root_ino: Option<InodeId>,
+    pub frozen_subrange: Option<(u16, u16)>,
+    pub deleting: bool,
+    pub freeze_lease_expires_ms: u64,
+}
+
+impl From<&DirMeta> for DirMetaV1 {
+    fn from(dm: &DirMeta) -> Self {
+        Self {
+            parent_ino: dm.parent_ino,
+            local_dentry_count: dm.local_dentry_count,
+            partitions: dm.partitions.clone(),
+            quota_root_ino: dm.quota_root_ino,
+            frozen_subrange: dm.frozen_subrange,
+            deleting: dm.deleting,
+            freeze_lease_expires_ms: dm.freeze_lease_expires_ms,
+        }
+    }
+}
+
+impl From<DirMetaV1> for DirMeta {
+    fn from(v1: DirMetaV1) -> Self {
+        Self {
+            parent_ino: v1.parent_ino,
+            local_dentry_count: v1.local_dentry_count,
+            partitions: v1.partitions,
+            quota_root_ino: v1.quota_root_ino,
+            frozen_subrange: v1.frozen_subrange,
+            deleting: v1.deleting,
+            freeze_lease_expires_ms: v1.freeze_lease_expires_ms,
+            installing_subrange: None,
+            installing_expires_ms: 0,
+            staging_partition: None,
+        }
+    }
 }
 
 impl DirMeta {
@@ -1113,9 +1163,13 @@ pub struct GetWriteCapEpochReq {
     pub shard_id: HomeShardId,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetWriteCapEpochResp {
     pub shard_cap_epoch: u64,
+    /// Unexpired per-inode `(inode_id, min_cap_gen, retention_until_ms)` revocation floors so
+    /// fresh/replacement storage targets rehydrate active lifecycle revocations on bootstrap.
+    #[serde(default)]
+    pub inode_min_cap_gens: Vec<(InodeId, u64, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1899,6 +1953,12 @@ pub struct GetDirMetaReq {
     pub dir_ino: InodeId,
 }
 
+/// Legacy V1 wire-compatible response for `NsGetDirMeta` (`0x0320`) matching `origin/main` (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirMetaV1Resp {
+    pub dir_meta: DirMetaV1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetDirMetaResp {
     pub dir_meta: DirMeta,
@@ -1917,6 +1977,13 @@ pub struct PreShardDirReq {
 pub struct SplitDirSubrangeReq {
     pub dir_ino: InodeId,
     pub dest_shard: HomeShardId,
+}
+
+/// Legacy V1 wire-compatible response for `NsSplitDirSubrange` (`0x0322`) matching `origin/main` (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDirSubrangeV1Resp {
+    pub dir_meta: DirMetaV1,
+    pub migrated_entries: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2804,6 +2871,10 @@ pub struct GetPeerAuthKeyResp {
     pub shard_cap_epochs: Vec<(HomeShardId, u64)>,
     #[serde(default)]
     pub peer_verifying_keys: Vec<(TargetId, [u8; 32])>,
+    /// Unexpired per-inode `(inode_id, min_cap_gen, retention_until_ms)` revocation floors so
+    /// fresh/replacement storage targets rehydrate lifecycle revocations on bootstrap.
+    #[serde(default)]
+    pub inode_min_cap_gens: Vec<(InodeId, u64, u64)>,
 }
 
 /// Meta-to-storage `StoragePeer`-authenticated write-capability revocation push (`0x0532`).

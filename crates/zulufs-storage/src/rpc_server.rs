@@ -1966,6 +1966,45 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .or_insert(epoch);
                     }
                 }
+                let now_ms = current_wall_ms();
+                for (ino, min_gen, ret_ms) in resp.inode_min_cap_gens {
+                    if min_gen == 0 {
+                        continue;
+                    }
+                    let retention_ms = ret_ms.max(now_ms.saturating_add(120_000));
+                    let (eff_gen, eff_ret, needs_update) = {
+                        let map = self.revoked_inode_caps.read();
+                        match map.get(&ino) {
+                            Some(&(cur_gen, cur_ret)) => {
+                                let upd = min_gen > cur_gen || retention_ms > cur_ret;
+                                (cur_gen.max(min_gen), cur_ret.max(retention_ms), upd)
+                            }
+                            None => (min_gen, retention_ms, true),
+                        }
+                    };
+                    if needs_update {
+                        self.target
+                            .meta_store()
+                            .put_write_cap_inode_revoke(
+                                &**self.target.kv(),
+                                ino,
+                                eff_gen,
+                                eff_ret,
+                                self.target.config().sync_wal,
+                            )
+                            .await?;
+                        let mut map = self.revoked_inode_caps.write();
+                        if map.len() > 4096 {
+                            map.retain(|_, &mut (_, r)| r >= now_ms);
+                        }
+                        map.entry(ino)
+                            .and_modify(|(g, r)| {
+                                *g = (*g).max(eff_gen);
+                                *r = (*r).max(eff_ret);
+                            })
+                            .or_insert((eff_gen, eff_ret));
+                    }
+                }
                 *self.meta_storage_verifying_key.write() = Some(meta_vk);
                 *self.peer_verifying_keys.write() = resp
                     .peer_verifying_keys
@@ -5632,6 +5671,7 @@ mod tests {
                             ),
                             shard_cap_epochs: Vec::new(),
                             peer_verifying_keys,
+                            inode_min_cap_gens: Vec::new(),
                         };
                         Ok(seal_with_key(
                             &key,
@@ -7640,6 +7680,7 @@ mod tests {
                                 ),
                                 shard_cap_epochs: Vec::new(),
                                 peer_verifying_keys,
+                                inode_min_cap_gens: Vec::new(),
                             })?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
@@ -8114,6 +8155,7 @@ mod tests {
                                 ),
                                 shard_cap_epochs: Vec::new(),
                                 peer_verifying_keys,
+                                inode_min_cap_gens: Vec::new(),
                             })?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,

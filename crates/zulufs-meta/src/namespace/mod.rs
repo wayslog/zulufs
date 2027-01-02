@@ -173,6 +173,11 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     redirect_candidate_lease_ms: std::sync::atomic::AtomicU64,
     /// Per-chunk rate-limit window bounding redirect candidate supersessions and storage revoke fan-out.
     redirect_supersede_windows: parking_lot::Mutex<HashMap<ChunkId, (Instant, u8)>>,
+    /// Unexpired per-inode `(min_cap_gen, retention_until_ms)` revocations rehydrated onto fresh
+    /// storage targets during `PlacementGetPeerAuthKey`.
+    recent_inode_revocations: parking_lot::Mutex<HashMap<InodeId, (u64, u64)>>,
+    /// Bounds concurrent cross-shard fan-out inside unauthenticated `NsGetDirQuota` queries.
+    quota_query_fanout_sem: Arc<tokio::sync::Semaphore>,
     /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
     /// counts or `NsGetShardLoad` storms when a directory cannot currently split.
     split_backoff: Mutex<HashMap<InodeId, SplitBackoffEntry>>,
@@ -444,6 +449,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 DEFAULT_REDIRECT_CANDIDATE_LEASE_MS,
             ),
             redirect_supersede_windows: parking_lot::Mutex::new(HashMap::new()),
+            recent_inode_revocations: parking_lot::Mutex::new(HashMap::new()),
+            quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
@@ -4990,6 +4997,49 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         self.current_shard_write_cap_epoch().await
     }
 
+    pub async fn current_write_cap_revocation_snapshot(
+        &self,
+    ) -> zulufs_common::Result<(u64, Vec<(InodeId, u64, u64)>)> {
+        let epoch = self.current_shard_write_cap_epoch().await?;
+        let now_ms = now_wall_ms();
+        let mut floors: Vec<(InodeId, u64, u64)> = {
+            let mut map = self.recent_inode_revocations.lock();
+            map.retain(|_, (_, exp)| *exp > now_ms);
+            map.iter()
+                .map(|(&ino, &(cap_gen, exp))| (ino, cap_gen, exp))
+                .collect()
+        };
+        if floors.is_empty() {
+            // Post-failover fallback: rehydrate persisted `b"CG/"` inode cap generations so a
+            // newly joined storage target never accepts tokens revoked before leader failover.
+            let retention_until_ms = now_ms.saturating_add(180_000);
+            for (k, v) in self
+                .kv
+                .scan_prefix(self.cfs.state_cf, PREFIX_INODE_WRITE_CAP_GEN)
+                .await?
+                .into_iter()
+                .take(4096)
+            {
+                if k.len() == 11 && v.len() >= 8 {
+                    let ino =
+                        InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
+                    let cap_gen = u64::from_be_bytes(v[..8].try_into().expect("8"));
+                    if cap_gen > 0 {
+                        floors.push((ino, cap_gen, retention_until_ms));
+                    }
+                }
+            }
+        }
+        Ok((epoch, floors))
+    }
+
+    pub async fn linearizable_write_cap_revocation_snapshot(
+        &self,
+    ) -> zulufs_common::Result<(u64, Vec<(InodeId, u64, u64)>)> {
+        let _ = self.ensure_linearizable_leader().await?;
+        self.current_write_cap_revocation_snapshot().await
+    }
+
     pub(crate) fn has_raft_membership(&self) -> bool {
         self.raft
             .metrics()
@@ -5049,6 +5099,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
         };
+        let now_ms = now_wall_ms();
+        let retention_until_ms = now_ms.saturating_add(180_000);
+        if let Some((ino, min_gen)) = inode_min
+            && min_gen > 0
+        {
+            let mut map = self.recent_inode_revocations.lock();
+            if map.len() >= 4096 {
+                map.retain(|_, (_, exp)| *exp > now_ms);
+            }
+            map.entry(ino)
+                .and_modify(|(g, exp)| {
+                    *g = (*g).max(min_gen);
+                    *exp = (*exp).max(retention_until_ms);
+                })
+                .or_insert((min_gen, retention_until_ms));
+        }
         if chain_table.targets.is_empty() {
             return Ok(true);
         }
@@ -5056,7 +5122,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             shard_id: self.fsm.config().home_shard,
             inode_min_cap_gen: inode_min,
             min_shard_cap_epoch: shard_epoch,
-            retention_until_ms: now_wall_ms().saturating_add(180_000),
+            retention_until_ms,
         };
         let inner = zulufs_common::encode_compact(&req)?;
         let meta_seed = graveyard_gc::ZeroizingSecret(
@@ -6803,6 +6869,47 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .map(|(dm, _)| dm)
     }
 
+    async fn fetch_remote_dir_meta_compat(
+        &self,
+        shard: zulufs_common::HomeShardId,
+        dir_ino: InodeId,
+    ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        let req = zulufs_common::GetDirMetaReq { dir_ino };
+        match self
+            .call_remote_shard::<_, zulufs_common::GetDirMetaResp>(
+                shard,
+                RpcOpCode::NsGetDirMetaV2,
+                false,
+                &req,
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .call_remote_shard(shard, RpcOpCode::NsGetDirMeta, false, &req)
+                    .await?;
+                Ok(zulufs_common::GetDirMetaResp {
+                    dir_meta: v1.dir_meta.into(),
+                    parent_gen: 0,
+                })
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .call_remote_shard(shard, RpcOpCode::NsGetDirMeta, false, &req)
+                    .await?;
+                Ok(zulufs_common::GetDirMetaResp {
+                    dir_meta: v1.dir_meta.into(),
+                    parent_gen: 0,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     async fn fetch_dir_meta_and_parent_gen(
         &self,
         dir_ino: InodeId,
@@ -6817,13 +6924,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 m5_enterprise::load_dir_parent_gen(self.kv.as_ref(), self.cfs, dir_ino).await?;
             Ok((dm, pgen))
         } else {
-            let resp: zulufs_common::GetDirMetaResp = self
-                .call_remote_shard(
-                    dir_ino.home_shard(),
-                    RpcOpCode::NsGetDirMeta,
-                    false,
-                    &zulufs_common::GetDirMetaReq { dir_ino },
-                )
+            let resp = self
+                .fetch_remote_dir_meta_compat(dir_ino.home_shard(), dir_ino)
                 .await?;
             Ok((resp.dir_meta, resp.parent_gen))
         }
@@ -6844,15 +6946,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
                 .await;
         }
-        match self
-            .call_remote_shard::<_, zulufs_common::GetDirMetaResp>(
-                part_shard,
-                RpcOpCode::NsGetDirMeta,
-                false,
-                &zulufs_common::GetDirMetaReq { dir_ino },
-            )
-            .await
-        {
+        match self.fetch_remote_dir_meta_compat(part_shard, dir_ino).await {
             Ok(resp) => Ok(resp.dir_meta),
             Err(ZulufsError::EntryNotFound(_)) => Err(ZulufsError::StaleDirPartitionEpoch {
                 expected: home_dm.max_partition_epoch().saturating_add(1),
@@ -7981,55 +8075,76 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let self_shard = self.fsm.config().home_shard;
         let mut adj_bytes: i128 = 0;
         let mut adj_inodes: i128 = 0;
-        for &sh in ledger.grants_by_shard.keys() {
-            if sh == self_shard {
-                continue;
-            }
-            if let Ok(st) = self
-                .call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
-                    sh,
-                    RpcOpCode::NsGetQuotaGrantStatus,
-                    false,
-                    &zulufs_common::GetQuotaGrantStatusReq {
-                        quota_root_ino: req.dir_ino,
-                    },
+        const MAX_GET_DIR_QUOTA_REMOTE_FANOUT: usize = 32;
+        const GET_DIR_QUOTA_FANOUT_DEADLINE: Duration = Duration::from_millis(500);
+        const GET_DIR_QUOTA_PER_SHARD_TIMEOUT: Duration = Duration::from_millis(200);
+        let remote_shards: Vec<zulufs_common::HomeShardId> = ledger
+            .grants_by_shard
+            .keys()
+            .copied()
+            .filter(|&sh| sh != self_shard)
+            .take(MAX_GET_DIR_QUOTA_REMOTE_FANOUT)
+            .collect();
+        if !remote_shards.is_empty() {
+            let _fanout_permit = self.quota_query_fanout_sem.try_acquire().map_err(|_| {
+                ZulufsError::Busy(
+                    "get_dir_quota cross-shard fan-out concurrency limit reached; retry".into(),
+                )
+            })?;
+            let fanout_deadline = Instant::now() + GET_DIR_QUOTA_FANOUT_DEADLINE;
+            for sh in remote_shards {
+                let Some(rem) = fanout_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let rpc_timeout = rem.min(GET_DIR_QUOTA_PER_SHARD_TIMEOUT);
+                if let Ok(Ok(st)) = tokio::time::timeout(
+                    rpc_timeout,
+                    self.call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
+                        sh,
+                        RpcOpCode::NsGetQuotaGrantStatus,
+                        false,
+                        &zulufs_common::GetQuotaGrantStatusReq {
+                            quota_root_ino: req.dir_ino,
+                        },
+                    ),
                 )
                 .await
-            {
-                let acked_for_sh = ledger.acked_recalls_by_shard.get(&sh);
-                let applied_seq = ledger
-                    .applied_recall_seq_by_shard
-                    .get(&sh)
-                    .copied()
-                    .unwrap_or(0);
-                let mut unapplied_rec_b = 0u64;
-                let mut unapplied_rec_i = 0u64;
-                let mut unapplied_ub: i128 = 0;
-                let mut unapplied_ui: i128 = 0;
-                for d in &st.pending_recalls {
-                    let already_applied = (d.recall_seq > 0 && d.recall_seq <= applied_seq)
-                        || acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
-                    if !already_applied {
-                        unapplied_rec_b = unapplied_rec_b.saturating_add(d.recalled_bytes);
-                        unapplied_rec_i = unapplied_rec_i.saturating_add(d.recalled_inodes);
-                        unapplied_ub =
-                            unapplied_ub.saturating_add(i128::from(d.net_unlimited_bytes));
-                        unapplied_ui =
-                            unapplied_ui.saturating_add(i128::from(d.net_unlimited_inodes));
+                {
+                    let acked_for_sh = ledger.acked_recalls_by_shard.get(&sh);
+                    let applied_seq = ledger
+                        .applied_recall_seq_by_shard
+                        .get(&sh)
+                        .copied()
+                        .unwrap_or(0);
+                    let mut unapplied_rec_b = 0u64;
+                    let mut unapplied_rec_i = 0u64;
+                    let mut unapplied_ub: i128 = 0;
+                    let mut unapplied_ui: i128 = 0;
+                    for d in &st.pending_recalls {
+                        let already_applied = (d.recall_seq > 0 && d.recall_seq <= applied_seq)
+                            || acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
+                        if !already_applied {
+                            unapplied_rec_b = unapplied_rec_b.saturating_add(d.recalled_bytes);
+                            unapplied_rec_i = unapplied_rec_i.saturating_add(d.recalled_inodes);
+                            unapplied_ub =
+                                unapplied_ub.saturating_add(i128::from(d.net_unlimited_bytes));
+                            unapplied_ui =
+                                unapplied_ui.saturating_add(i128::from(d.net_unlimited_inodes));
+                        }
                     }
-                }
-                if st.initialized || !st.pending_recalls.is_empty() {
-                    let eff_avail_b = st.avail_bytes.saturating_add(unapplied_rec_b);
-                    let eff_avail_i = st.avail_inodes.saturating_add(unapplied_rec_i);
-                    let eff_ub = i128::from(st.net_used_bytes).saturating_add(unapplied_ub);
-                    let eff_ui = i128::from(st.net_used_inodes).saturating_add(unapplied_ui);
-                    // Accumulate signed adjustments across all remote shards in `i128` before
-                    // clamping once to `u64` so cross-shard `bounded <-> unlimited` transitions
-                    // never suffer premature per-shard saturation!
-                    adj_bytes =
-                        adj_bytes.saturating_add(eff_ub.saturating_sub(i128::from(eff_avail_b)));
-                    adj_inodes =
-                        adj_inodes.saturating_add(eff_ui.saturating_sub(i128::from(eff_avail_i)));
+                    if st.initialized || !st.pending_recalls.is_empty() {
+                        let eff_avail_b = st.avail_bytes.saturating_add(unapplied_rec_b);
+                        let eff_avail_i = st.avail_inodes.saturating_add(unapplied_rec_i);
+                        let eff_ub = i128::from(st.net_used_bytes).saturating_add(unapplied_ub);
+                        let eff_ui = i128::from(st.net_used_inodes).saturating_add(unapplied_ui);
+                        // Accumulate signed adjustments across all remote shards in `i128` before
+                        // clamping once to `u64` so cross-shard `bounded <-> unlimited` transitions
+                        // never suffer premature per-shard saturation!
+                        adj_bytes = adj_bytes
+                            .saturating_add(eff_ub.saturating_sub(i128::from(eff_avail_b)));
+                        adj_inodes = adj_inodes
+                            .saturating_add(eff_ui.saturating_sub(i128::from(eff_avail_i)));
+                    }
                 }
             }
         }

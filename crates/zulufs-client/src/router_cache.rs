@@ -948,14 +948,40 @@ impl RouterCache {
         {
             return Ok(cached);
         }
-        let resp: GetDirMetaResp = self
-            .call_meta_shard(
+        let req = GetDirMetaReq { dir_ino };
+        let resp: GetDirMetaResp = match self
+            .call_meta_shard::<_, GetDirMetaResp>(
                 dir_ino.home_shard(),
-                RpcOpCode::NsGetDirMeta,
+                RpcOpCode::NsGetDirMetaV2,
                 false,
-                &GetDirMetaReq { dir_ino },
+                &req,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .call_meta_shard(dir_ino.home_shard(), RpcOpCode::NsGetDirMeta, false, &req)
+                    .await?;
+                GetDirMetaResp {
+                    dir_meta: v1.dir_meta.into(),
+                    parent_gen: 0,
+                }
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .call_meta_shard(dir_ino.home_shard(), RpcOpCode::NsGetDirMeta, false, &req)
+                    .await?;
+                GetDirMetaResp {
+                    dir_meta: v1.dir_meta.into(),
+                    parent_gen: 0,
+                }
+            }
+            Err(other) => return Err(other),
+        };
         {
             let mut active_shards: Vec<HomeShardId> = Vec::new();
             for p in &resp.dir_meta.partitions {

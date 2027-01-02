@@ -3600,8 +3600,8 @@ async fn cycle28_client_enforces_paid_byte_limit_before_storage_write_under_part
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use zulufs_common::{
-        ChunkAllocMap, GetDirMetaResp, GetattrResp, InodeAttr, InodeTruncateFence,
-        ReserveChunksResp, SessionHeartbeatV2Resp,
+        ChunkAllocMap, GetattrResp, InodeAttr, InodeTruncateFence, ReserveChunksResp,
+        SessionHeartbeatV2Resp,
     };
     use zulufs_transport::{
         ExternalRmaSlice, RpcContext, RpcHandler, TcpTransport, UnregisteredExternalRegion,
@@ -3922,9 +3922,8 @@ async fn cycle28_client_enforces_paid_byte_limit_before_storage_write_under_part
                             )
                             .unwrap(),
                         );
-                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
-                            dir_meta: dm,
-                            parent_gen: 0,
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetDirMetaV1Resp {
+                            dir_meta: zulufs_common::DirMetaV1::from(&dm),
                         })
                     }
                     Some(zulufs_common::RpcOpCode::NsReserveChunksV2) => {
@@ -4034,9 +4033,7 @@ async fn cycle29_pending_trim_close_falls_back_on_legacy_unknown_op_invalid_argu
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use zulufs_common::{
-        CloseFileReq, GetDirMetaResp, PlacementGetShardMapResp, SessionHeartbeatV2Resp,
-    };
+    use zulufs_common::{CloseFileReq, PlacementGetShardMapResp, SessionHeartbeatV2Resp};
     use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
 
     struct LegacyCloseMock {
@@ -4123,9 +4120,8 @@ async fn cycle29_pending_trim_close_falls_back_on_legacy_unknown_op_invalid_argu
                             )
                             .unwrap(),
                         );
-                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
-                            dir_meta: dm,
-                            parent_gen: 0,
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetDirMetaV1Resp {
+                            dir_meta: zulufs_common::DirMetaV1::from(&dm),
                         })
                     }
                     Some(zulufs_common::RpcOpCode::NsReserveChunksV2) => {
@@ -8751,6 +8747,182 @@ async fn cycle40_redirect_supersession_requires_writer_handle_preserves_deadline
         "authorize_chunk_redirect without active writer handle must fail PermissionDenied, got {closed_err:?}"
     );
 
+    client.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Cycle 41 regression (`PRRT_kwDOWc4Yj87LTGre`, `PRRT_kwDOWc4Yj87LTQdu`):
+/// 1. After unlinking+closing a finite-quota file (revoking its unexpired `WriteCapToken` via
+///    per-inode `cap_gen`), `PlacementGetPeerAuthKey` returns the unexpired per-inode floor in
+///    `inode_min_cap_gens` so a fresh/replacement storage target rehydrates it on bootstrap.
+/// 2. Legacy `NsGetDirMeta` (`0x0320`) returns exact V1 `GetDirMetaV1Resp` wire bytes with zero
+///    trailing bytes, while `NsGetDirMetaV2` (`0x0346`) returns full `GetDirMetaResp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle41_fresh_storage_target_rehydrates_inode_revocations_and_v1_dir_meta_compat() {
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, ControlAuthRole, GetDirMetaReq, GetDirMetaResp, GetDirMetaV1Resp,
+        GetPeerAuthKeyReq, GetPeerAuthKeyResp, ReserveChunksV2Req, RpcOpCode, TargetId,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, derive_target_node_key,
+        open_authenticated_response, random_auth_nonce, seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_transport::TcpTransport;
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
+        .await
+        .unwrap();
+
+    let qdir = client
+        .mkdir(InodeId::ROOT, "c41_rehydrate_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+
+    let (fh, attr) = client
+        .create(qdir, "revoked.bin", 0o644, None)
+        .await
+        .unwrap();
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    client.close(&fh).await.unwrap();
+    client.unlink(qdir, "revoked.bin").await.unwrap();
+
+    // 1. Fresh/replacement target calling PlacementGetPeerAuthKey receives the unexpired inode floor.
+    let tcp = TcpTransport::new();
+    let meta_ep = cluster.meta_addrs[0].clone();
+    let tid = TargetId(1);
+    let ct = cluster.meta.placement().fsm().snapshot_chain_table().0;
+    let tinfo = ct.targets.get(&tid).expect("target 1 registered");
+    let tk = derive_target_node_key(
+        &zulufs_common::default_node_auth_secret(),
+        tid,
+        tinfo.host_id,
+        tinfo.rack_id,
+        &tinfo.endpoint,
+    );
+    let req = GetPeerAuthKeyReq {
+        target_id: tid,
+        boot_instance_id: tinfo.boot_instance_id,
+        mask_nonce: random_auth_nonce(),
+    };
+    let mut hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        41_001,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let nonce = random_auth_nonce();
+    let inner = zulufs_common::encode_compact(&req).unwrap();
+    let sealed = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &tk,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
+        zulufs_common::current_wall_ms(),
+        nonce,
+        &inner,
+    );
+    hdr.payload_len = sealed.len() as u32;
+    let raw_resp = tcp
+        .call_rpc_frame(
+            &meta_ep,
+            hdr,
+            bytes::Bytes::from(sealed),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let verified = open_authenticated_response(
+        &raw_resp,
+        &tk,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
+        &nonce,
+        tid,
+    )
+    .unwrap();
+    let peer_resp: GetPeerAuthKeyResp = zulufs_common::decode_compact(verified).unwrap();
+    assert!(
+        peer_resp
+            .inode_min_cap_gens
+            .iter()
+            .any(|&(ino, g, exp)| ino == attr.inode_id
+                && g >= 1
+                && exp > zulufs_common::current_wall_ms()),
+        "PlacementGetPeerAuthKey must return unexpired per-inode floor for {:?}, got {:?}",
+        attr.inode_id,
+        peer_resp.inode_min_cap_gens
+    );
+
+    // 2. NsGetDirMeta (0x0320) returns exact V1 GetDirMetaV1Resp wire bytes; NsGetDirMetaV2 (0x0346) returns full GetDirMetaResp.
+    let dm_req_bytes = zulufs_common::encode_compact(&GetDirMetaReq { dir_ino: qdir }).unwrap();
+    let hdr_v1 = WireFrameHeader::new(
+        RpcOpCode::NsGetDirMeta as u16,
+        0,
+        41_002,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        dm_req_bytes.len() as u32,
+    )
+    .with_target_shard(HomeShardId(0));
+    let raw_v1 = tcp
+        .call_rpc_frame(
+            &meta_ep,
+            hdr_v1,
+            bytes::Bytes::from(dm_req_bytes.clone()),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let v1: GetDirMetaV1Resp = zulufs_common::decode_compact(&raw_v1).expect(
+        "NsGetDirMeta (0x0320) must decode strictly as GetDirMetaV1Resp with zero trailing bytes",
+    );
+    assert_eq!(v1.dir_meta.parent_ino, InodeId::ROOT);
+
+    let hdr_v2 = WireFrameHeader::new(
+        RpcOpCode::NsGetDirMetaV2 as u16,
+        0,
+        41_003,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        dm_req_bytes.len() as u32,
+    )
+    .with_target_shard(HomeShardId(0));
+    let raw_v2 = tcp
+        .call_rpc_frame(
+            &meta_ep,
+            hdr_v2,
+            bytes::Bytes::from(dm_req_bytes),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let v2: GetDirMetaResp = zulufs_common::decode_compact(&raw_v2)
+        .expect("NsGetDirMetaV2 (0x0346) must decode as full GetDirMetaResp");
+    assert_eq!(v2.dir_meta.parent_ino, InodeId::ROOT);
+
+    tcp.shutdown();
     client.shutdown();
     cluster.shutdown().await;
 }

@@ -388,6 +388,20 @@ async fn main() -> ExitCode {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            if server
+                .placement()
+                .raft()
+                .metrics()
+                .borrow()
+                .current_leader
+                .is_none()
+            {
+                eprintln!(
+                    "zulufs-meta timed out waiting for PlacementGroup leader election before readiness"
+                );
+                server.shutdown().await;
+                return ExitCode::FAILURE;
+            }
         }
         for &sh in &shard_ids {
             if let Some(ns) = server.namespace_shard(sh) {
@@ -397,8 +411,15 @@ async fn main() -> ExitCode {
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
+                if ns.raft().metrics().borrow().current_leader.is_none() {
+                    eprintln!(
+                        "zulufs-meta timed out waiting for NamespaceGroup shard {sh:?} leader election before readiness"
+                    );
+                    server.shutdown().await;
+                    return ExitCode::FAILURE;
+                }
             }
-            let _ = server
+            if let Err(e) = server
                 .placement()
                 .register_shard_anywhere(
                     PlacementRegisterShardReq {
@@ -407,7 +428,14 @@ async fn main() -> ExitCode {
                     },
                     40,
                 )
-                .await;
+                .await
+            {
+                eprintln!(
+                    "zulufs-meta failed to register NamespaceGroup shard {sh:?} with PlacementGroup: {e}"
+                );
+                server.shutdown().await;
+                return ExitCode::FAILURE;
+            }
         }
     }
 

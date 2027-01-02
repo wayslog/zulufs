@@ -500,7 +500,9 @@ pub(crate) const fn is_operator_admin_ns_rpc(op: RpcOpCode) -> bool {
     matches!(
         op,
         RpcOpCode::NsPreShardDir
+            | RpcOpCode::NsPreShardDirV2
             | RpcOpCode::NsSplitDirSubrange
+            | RpcOpCode::NsSplitDirSubrangeV2
             | RpcOpCode::NsSetDirQuota
             | RpcOpCode::NsListTrash
             | RpcOpCode::NsRestoreTrash
@@ -1386,11 +1388,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     shard_map.shard_routes.keys().copied().collect();
                 all_shards.extend(self.shards.keys().copied());
                 let mut shard_cap_epochs = Vec::with_capacity(all_shards.len());
+                let mut inode_min_cap_gens: Vec<(zulufs_common::InodeId, u64, u64)> = Vec::new();
                 for shard_id in all_shards {
-                    let epoch = if let Some(ns) = self.shards.get(&shard_id)
+                    let (epoch, floors) = if let Some(ns) = self.shards.get(&shard_id)
                         && ns.is_leader()
                     {
-                        ns.linearizable_shard_write_cap_epoch().await?
+                        ns.linearizable_write_cap_revocation_snapshot().await?
                     } else if shard_map
                         .shard_routes
                         .get(&shard_id)
@@ -1410,13 +1413,13 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         )
                         .await
                         {
-                            Ok(resp) => resp.shard_cap_epoch,
+                            Ok(resp) => (resp.shard_cap_epoch, resp.inode_min_cap_gens),
                             Err(ZulufsError::UnsupportedOperation(_)) => {
                                 tracing::warn!(
                                     shard_id = shard_id.0,
                                     "Remote NamespaceGroup shard does not support NsGetWriteCapEpoch; assuming 0 for rolling upgrade"
                                 );
-                                0
+                                (0, Vec::new())
                             }
                             Err(ZulufsError::InvalidArgument(ref msg))
                                 if msg.contains("unknown op_code")
@@ -1426,7 +1429,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                                     shard_id = shard_id.0,
                                     "Remote NamespaceGroup shard does not support NsGetWriteCapEpoch; assuming 0 for rolling upgrade"
                                 );
-                                0
+                                (0, Vec::new())
                             }
                             Err(e) => return Err(e),
                         }
@@ -1434,7 +1437,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         if ns.has_raft_membership() {
                             return Err(ns.not_leader_err());
                         }
-                        ns.current_shard_write_cap_epoch().await?
+                        ns.current_write_cap_revocation_snapshot().await?
                     } else {
                         return Err(ZulufsError::TransportClosed(format!(
                             "shard {shard_id:?} has no registered endpoints for write-cap epoch query"
@@ -1443,11 +1446,13 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     if epoch > 0 {
                         shard_cap_epochs.push((shard_id, epoch));
                     }
+                    inode_min_cap_gens.extend(floors);
                 }
                 encode_ok(&zulufs_common::GetPeerAuthKeyResp {
                     masked_storage_peer_key,
                     shard_cap_epochs,
                     peer_verifying_keys,
+                    inode_min_cap_gens,
                 })
             }
             RpcOpCode::PlacementGetChainTable => encode_ok(
@@ -1758,12 +1763,13 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 let req: zulufs_common::GetWriteCapEpochReq =
                     zulufs_common::decode_compact(&payload)?;
                 let sh = Self::verify_resource_home_shard(op, target_shard, req.shard_id)?;
-                let epoch = self
+                let (epoch, inode_min_cap_gens) = self
                     .ns_for_shard(Some(sh))?
-                    .linearizable_shard_write_cap_epoch()
+                    .linearizable_write_cap_revocation_snapshot()
                     .await?;
                 encode_ok(&zulufs_common::GetWriteCapEpochResp {
                     shard_cap_epoch: epoch,
+                    inode_min_cap_gens,
                 })
             }
             RpcOpCode::NsAuthorizeChunkRedirect => {
@@ -1838,15 +1844,42 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsGetDirMeta => {
                 let req: zulufs_common::GetDirMetaReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                let resp = self.ns_for_shard(sh)?.get_dir_meta(req).await?;
+                encode_ok(&zulufs_common::GetDirMetaV1Resp {
+                    dir_meta: zulufs_common::DirMetaV1::from(&resp.dir_meta),
+                })
+            }
+            RpcOpCode::NsGetDirMetaV2 => {
+                let req: zulufs_common::GetDirMetaReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.get_dir_meta(req).await?)
             }
             RpcOpCode::NsPreShardDir => {
                 let req: zulufs_common::PreShardDirReq = zulufs_common::decode_compact(&payload)?;
                 let sh =
                     Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                let resp = self.ns_for_shard(Some(sh))?.pre_shard_dir(req).await?;
+                encode_ok(&zulufs_common::GetDirMetaV1Resp {
+                    dir_meta: zulufs_common::DirMetaV1::from(&resp.dir_meta),
+                })
+            }
+            RpcOpCode::NsPreShardDirV2 => {
+                let req: zulufs_common::PreShardDirReq = zulufs_common::decode_compact(&payload)?;
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
                 encode_ok(&self.ns_for_shard(Some(sh))?.pre_shard_dir(req).await?)
             }
             RpcOpCode::NsSplitDirSubrange => {
+                let req: zulufs_common::SplitDirSubrangeReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                let resp = self.ns_for_shard(sh)?.split_dir_subrange(req).await?;
+                encode_ok(&zulufs_common::SplitDirSubrangeV1Resp {
+                    dir_meta: zulufs_common::DirMetaV1::from(&resp.dir_meta),
+                    migrated_entries: resp.migrated_entries,
+                })
+            }
+            RpcOpCode::NsSplitDirSubrangeV2 => {
                 let req: zulufs_common::SplitDirSubrangeReq =
                     zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
