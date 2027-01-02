@@ -322,7 +322,23 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     }
 
     // 5. Verify `zulufs quota get` and `zulufs trash list` CLI commands against the live cluster.
+    let unauth_q_out = Command::new(admin_bin)
+        .args([
+            "quota",
+            "get",
+            "--meta",
+            &addr1,
+            "--dir-ino",
+            &dir_ino.as_raw().to_string(),
+        ])
+        .output()
+        .expect("run unauthenticated zulufs quota get");
+    assert!(
+        !unauth_q_out.status.success(),
+        "zulufs quota get without ZULUFS_ADMIN_AUTH_TOKEN must fail"
+    );
     let q_out = Command::new(admin_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
         .args([
             "quota",
             "get",

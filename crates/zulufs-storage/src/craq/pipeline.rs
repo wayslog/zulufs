@@ -1330,12 +1330,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardWriteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
         authorize_upstream_craq_sender(sender, &members, tail_learner, my_tid, "CraqForwardWrite")?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let recv_hop = if tail_learner == Some(my_tid) {
             HopChannel::AdminBg
         } else if members.last() == Some(&my_tid) {
@@ -2475,7 +2477,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqCommitCleanReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, tail_learner) =
@@ -2494,6 +2497,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 )));
             }
         }
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let committed_version = if req.rollback_uncommitted_above {
             if let Some(&next_tid) = members.get(pos + 1) {
                 let next_ep = self.target_endpoint(next_tid)?;
@@ -2986,7 +2990,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardTruncateReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -2998,6 +3003,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             my_tid,
             "CraqForwardTruncate",
         )?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
@@ -3610,7 +3616,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardDeleteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -3622,6 +3629,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             my_tid,
             "CraqForwardDelete",
         )?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;

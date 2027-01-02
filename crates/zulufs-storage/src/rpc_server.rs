@@ -99,9 +99,20 @@ impl Drop for ZeroizingKey {
 
 type PeerAuthNonceKey = (u16, u8, [u8; 16]);
 
+pub(crate) struct PendingPeerAuthNonce {
+    op_code: u16,
+    role: ControlAuthRole,
+    sender_id: u64,
+    nonce: [u8; 16],
+    ts_ms: u64,
+    now_wall: u64,
+}
+
 struct PeerAuthNonceCache {
     cap: usize,
-    nonces: HashMap<PeerAuthNonceKey, (u64, Instant)>,
+    nonces: HashMap<PeerAuthNonceKey, (u64, Instant, u64)>,
+    per_sender_counts: HashMap<u64, usize>,
+    non_meta_count: usize,
     by_mono_expiry: BTreeSet<(Instant, PeerAuthNonceKey)>,
     wall_rollback_defer_until: Option<Instant>,
 }
@@ -111,8 +122,22 @@ impl PeerAuthNonceCache {
         Self {
             cap,
             nonces: HashMap::new(),
+            per_sender_counts: HashMap::new(),
+            non_meta_count: 0,
             by_mono_expiry: BTreeSet::new(),
             wall_rollback_defer_until: None,
+        }
+    }
+
+    fn decrement_sender(&mut self, sender_id: u64) {
+        if let Some(cnt) = self.per_sender_counts.get_mut(&sender_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.per_sender_counts.remove(&sender_id);
+            }
+        }
+        if sender_id != 0 {
+            self.non_meta_count = self.non_meta_count.saturating_sub(1);
         }
     }
 
@@ -130,14 +155,15 @@ impl PeerAuthNonceCache {
             }
             self.by_mono_expiry.pop_first();
             steps += 1;
-            if let Some(&(exp_wall, cur_mono)) = self.nonces.get(&old_key)
+            if let Some(&(exp_wall, cur_mono, sender_id)) = self.nonces.get(&old_key)
                 && cur_mono == exp_mono
             {
                 if now_wall > exp_wall {
                     self.nonces.remove(&old_key);
+                    self.decrement_sender(sender_id);
                 } else {
                     let deferred = now_mono + Duration::from_secs(5);
-                    self.nonces.insert(old_key, (exp_wall, deferred));
+                    self.nonces.insert(old_key, (exp_wall, deferred, sender_id));
                     self.by_mono_expiry.insert((deferred, old_key));
                     self.wall_rollback_defer_until = Some(deferred);
                     break;
@@ -146,10 +172,12 @@ impl PeerAuthNonceCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_and_insert(
         &mut self,
         op_code: u16,
         role: ControlAuthRole,
+        sender_id: u64,
         nonce: [u8; 16],
         ts_ms: u64,
         now_wall: u64,
@@ -167,15 +195,45 @@ impl PeerAuthNonceCache {
             ));
         }
         self.drain_expired_step(now_wall, now_mono, MAX_PEER_AUTH_NONCE_EXPIRY_PER_CALL);
-        if self.nonces.len() >= self.cap {
+        let reserved_meta = self.cap / 4;
+        let max_non_meta = self.cap.saturating_sub(reserved_meta);
+        let per_target_cap = (self.cap / 8).max(1);
+        let needs_drain = self.nonces.len() >= self.cap
+            || (sender_id != 0
+                && (self.non_meta_count >= max_non_meta
+                    || self.per_sender_counts.get(&sender_id).copied().unwrap_or(0)
+                        >= per_target_cap));
+        if needs_drain {
             while let Some(&(exp_mono, _)) = self.by_mono_expiry.first() {
-                if exp_mono > now_mono || self.nonces.len() < self.cap {
+                if exp_mono > now_mono {
                     break;
                 }
                 if self.wall_rollback_defer_until.is_some_and(|u| now_mono < u) {
                     break;
                 }
                 self.drain_expired_step(now_wall, now_mono, MAX_PEER_AUTH_NONCE_EXPIRY_PER_CALL);
+                let still_full = self.nonces.len() >= self.cap
+                    || (sender_id != 0
+                        && (self.non_meta_count >= max_non_meta
+                            || self.per_sender_counts.get(&sender_id).copied().unwrap_or(0)
+                                >= per_target_cap));
+                if !still_full {
+                    break;
+                }
+            }
+        }
+        if sender_id != 0 {
+            let sender_cnt = self.per_sender_counts.get(&sender_id).copied().unwrap_or(0);
+            if sender_cnt >= per_target_cap {
+                return Err(ZulufsError::Busy(format!(
+                    "storage auth nonce per-sender quota reached for TargetId({sender_id}) ({sender_cnt} active entries)"
+                )));
+            }
+            if self.non_meta_count >= max_non_meta {
+                return Err(ZulufsError::Busy(format!(
+                    "storage auth nonce non-Meta quota reached ({} active entries; {} reserved for Meta)",
+                    self.non_meta_count, reserved_meta
+                )));
             }
         }
         if self.nonces.len() >= self.cap {
@@ -194,7 +252,11 @@ impl PeerAuthNonceCache {
                 .saturating_add(PEER_AUTH_NONCE_CLOCK_MARGIN_MS),
         );
         let exp_mono = now_mono + Duration::from_millis(rem_ms);
-        self.nonces.insert(key, (exp_wall, exp_mono));
+        self.nonces.insert(key, (exp_wall, exp_mono, sender_id));
+        *self.per_sender_counts.entry(sender_id).or_insert(0) += 1;
+        if sender_id != 0 {
+            self.non_meta_count = self.non_meta_count.saturating_add(1);
+        }
         self.by_mono_expiry.insert((exp_mono, key));
         Ok(())
     }
@@ -1655,6 +1717,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         op_code: u16,
         role: ControlAuthRole,
+        sender_id: u64,
         nonce: [u8; 16],
         ts_ms: u64,
         now_wall: u64,
@@ -1676,9 +1739,32 @@ impl<K: KvEngine> StorageRpcServer<K> {
         } else {
             &self.seen_peer_data_nonces
         };
-        cache
-            .lock()
-            .check_and_insert(op_code, role, nonce, ts_ms, now_wall, Instant::now())
+        cache.lock().check_and_insert(
+            op_code,
+            role,
+            sender_id,
+            nonce,
+            ts_ms,
+            now_wall,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn commit_peer_auth_nonce(
+        &self,
+        pending: Option<PendingPeerAuthNonce>,
+    ) -> Result<()> {
+        if let Some(p) = pending {
+            self.record_peer_auth_nonce(
+                p.op_code,
+                p.role,
+                p.sender_id,
+                p.nonce,
+                p.ts_ms,
+                p.now_wall,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::type_complexity)]
@@ -1733,11 +1819,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         (res, refreshable)
     }
 
-    pub(crate) async fn peel_storage_peer_auth(
+    pub(crate) async fn peel_storage_peer_auth_unrecorded(
         &self,
         ctx: &RpcContext,
         payload: Bytes,
-    ) -> Result<(Option<StoragePeerSender>, Bytes)> {
+    ) -> Result<(
+        Option<StoragePeerSender>,
+        Option<PendingPeerAuthNonce>,
+        Bytes,
+    )> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
             let now_wall = current_wall_ms();
             let (first_res, refreshable) = self.try_open_storage_peer_once(ctx, &payload, now_wall);
@@ -1768,21 +1858,26 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 }
                 Err(err) => return Err(err),
             };
-            self.record_peer_auth_nonce(
-                ctx.header.op_code,
-                ControlAuthRole::StoragePeer,
+            let sender_id = match sender {
+                StoragePeerSender::Meta => 0u64,
+                StoragePeerSender::Target(tid) => u64::from(tid.0),
+            };
+            let pending = PendingPeerAuthNonce {
+                op_code: ctx.header.op_code,
+                role: ControlAuthRole::StoragePeer,
+                sender_id,
                 nonce,
                 ts_ms,
                 now_wall,
-            )?;
+            };
             let offset = payload.len() - inner_len;
-            Ok((Some(sender), payload.slice(offset..)))
+            Ok((Some(sender), Some(pending), payload.slice(offset..)))
         } else if self.require_peer_auth.load(Ordering::Acquire) {
             Err(ZulufsError::PermissionDenied(
                 "storage peer RPC requires StoragePeer authentication".into(),
             ))
         } else {
-            Ok((None, payload))
+            Ok((None, None, payload))
         }
     }
 
@@ -1791,13 +1886,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, inner) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending, inner) = self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         if let Some(StoragePeerSender::Target(tid)) = sender {
             return Err(ZulufsError::PermissionDenied(format!(
                 "RPC op 0x{:04x} requires Meta authorization (rejected storage target {tid:?})",
                 ctx.header.op_code
             )));
         }
+        self.commit_peer_auth_nonce(pending)?;
         Ok(inner)
     }
 
@@ -1833,7 +1929,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     ))),
                 },
             )?;
-            self.record_peer_auth_nonce(ctx.header.op_code, role, nonce, ts_ms, now_wall)?;
+            self.record_peer_auth_nonce(ctx.header.op_code, role, 0, nonce, ts_ms, now_wall)?;
             let offset = payload.len() - inner.len();
             Ok(payload.slice(offset..))
         } else if self.require_peer_auth.load(Ordering::Acquire) {

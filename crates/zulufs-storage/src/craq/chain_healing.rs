@@ -314,7 +314,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let (sender, payload) = self.peel_storage_peer_auth(ctx, payload).await?;
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqSplicePendingDirtyReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -337,6 +338,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 )));
             }
         }
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let lock = self.splice_gate().chain_lock(req.chain_id);
         let _g = lock.lock().await;
         // B-P0-5: Run destructive `splice_local_tail_pdirty` + `tail_queue().clear_chain` ONLY

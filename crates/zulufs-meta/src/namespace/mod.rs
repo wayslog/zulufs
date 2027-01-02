@@ -454,7 +454,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             redirect_supersede_windows: parking_lot::Mutex::new(HashMap::new()),
             recent_inode_revocations: parking_lot::Mutex::new(HashMap::new()),
             revocation_cache_hydrated_key: parking_lot::Mutex::new(None),
-            quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+            quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(8)),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
@@ -8098,7 +8098,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let self_shard = self.fsm.config().home_shard;
         let mut adj_bytes: i128 = 0;
         let mut adj_inodes: i128 = 0;
-        const MAX_GET_DIR_QUOTA_CONCURRENCY: usize = 8;
+        const MAX_GET_DIR_QUOTA_CONCURRENCY: usize = 4;
         const GET_DIR_QUOTA_FANOUT_DEADLINE: Duration = Duration::from_millis(1500);
         const GET_DIR_QUOTA_PER_SHARD_TIMEOUT: Duration = Duration::from_millis(300);
         let remote_shards: Vec<zulufs_common::HomeShardId> = ledger

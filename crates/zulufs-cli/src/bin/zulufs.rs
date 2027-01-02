@@ -261,6 +261,9 @@ enum QuotaCommand {
         meta: Vec<String>,
         #[arg(long)]
         dir_ino: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
 }
 
@@ -802,7 +805,19 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            QuotaCommand::Get { meta, dir_ino } => {
+            QuotaCommand::Get {
+                meta,
+                dir_ino,
+                admin_token_file,
+            } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -811,7 +826,9 @@ async fn main() -> ExitCode {
                     eprintln!("error: failed to connect to MetaServer");
                     return ExitCode::FAILURE;
                 };
-                let res = client.get_dir_quota(InodeId::from_raw(dir_ino)).await;
+                let res = client
+                    .get_dir_quota_with_auth(InodeId::from_raw(dir_ino), auth.role, &auth.secret)
+                    .await;
                 client.shutdown();
                 match res {
                     Ok(q) => {

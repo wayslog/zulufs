@@ -282,6 +282,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             )),
             peer_auth_key_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             peer_auth_key_rate: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            dir_quota_rate: parking_lot::Mutex::new(std::collections::HashMap::new()),
         });
         let endpoint = tcp.bind_and_serve(&config.bind_addr, handler, None).await?;
 
@@ -506,6 +507,7 @@ pub(crate) const fn is_operator_admin_ns_rpc(op: RpcOpCode) -> bool {
             | RpcOpCode::NsSplitDirSubrange
             | RpcOpCode::NsSplitDirSubrangeV2
             | RpcOpCode::NsSetDirQuota
+            | RpcOpCode::NsGetDirQuota
             | RpcOpCode::NsListTrash
             | RpcOpCode::NsListTrashV2
             | RpcOpCode::NsRestoreTrash
@@ -638,6 +640,8 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     peer_auth_key_sem: Arc<tokio::sync::Semaphore>,
     peer_auth_key_rate:
         parking_lot::Mutex<std::collections::HashMap<TargetId, (std::time::Instant, u32)>>,
+    dir_quota_rate:
+        parking_lot::Mutex<std::collections::HashMap<IpAddr, (std::time::Instant, u32)>>,
 }
 
 struct VerifiedAuth {
@@ -1274,6 +1278,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         target_shard: Option<HomeShardId>,
         payload: Bytes,
         auth_nonce: Option<crate::placement::AuthNonce>,
+        peer_addr: Option<SocketAddr>,
     ) -> Result<Bytes> {
         match op {
             // --- Multi-Raft consensus RPCs (preserve `Result<Resp, RaftError>` losslessly!) ---
@@ -1976,6 +1981,31 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 encode_ok(&self.ns_for_shard(Some(sh))?.set_dir_quota(req).await?)
             }
             RpcOpCode::NsGetDirQuota => {
+                const MAX_DIR_QUOTA_PER_IP_PER_SEC: u32 = 16;
+                const DIR_QUOTA_RATE_WINDOW: std::time::Duration =
+                    std::time::Duration::from_secs(1);
+                let client_ip = peer_addr
+                    .map(|p| canonical_ip(p.ip()))
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                {
+                    let now = std::time::Instant::now();
+                    let mut rate = self.dir_quota_rate.lock();
+                    if rate.len() > 4096 {
+                        rate.retain(|_, (win_start, _)| {
+                            now.saturating_duration_since(*win_start) < DIR_QUOTA_RATE_WINDOW
+                        });
+                    }
+                    let entry = rate.entry(client_ip).or_insert((now, 0));
+                    if now.saturating_duration_since(entry.0) >= DIR_QUOTA_RATE_WINDOW {
+                        *entry = (now, 1);
+                    } else if entry.1 >= MAX_DIR_QUOTA_PER_IP_PER_SEC {
+                        return Err(ZulufsError::Busy(
+                            "NsGetDirQuota per-client rate limit exceeded; retry".into(),
+                        ));
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                }
                 let req: zulufs_common::GetDirQuotaReq = zulufs_common::decode_compact(&payload)?;
                 let sh =
                     Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
@@ -2165,6 +2195,7 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
                     ctx.header.target_shard(),
                     verified.inner_payload,
                     verified.auth_nonce,
+                    ctx.peer_addr,
                 )
                 .await?;
             if let Some(g) = guard {

@@ -4192,17 +4192,34 @@ impl ZulufsClient {
         .await
     }
 
-    pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
+    pub async fn get_dir_quota_with_auth(
+        &self,
+        dir_ino: InodeId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<Option<DirQuota>> {
         let resp: GetDirQuotaResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsGetDirQuota,
                 false,
+                role,
+                secret,
                 &GetDirQuotaReq { dir_ino },
             )
             .await?;
         Ok(resp.quota)
+    }
+
+    pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.get_dir_quota_with_auth(
+            dir_ino,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
     pub async fn list_trash_with_auth(
