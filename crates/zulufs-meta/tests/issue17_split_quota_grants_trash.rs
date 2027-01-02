@@ -38847,3 +38847,223 @@ async fn cycle37_pre_refund_revocation_fail_closed_across_rename_overwrite_trunc
     target_tcp.shutdown();
     srv.shutdown().await;
 }
+
+/// Cycle 42 regression test (`PRRT_kwDOWc4Yj87LTjA5`):
+/// `get_dir_quota` must query and reconcile EVERY remote grant holder (here 40 > 32 remote shards)
+/// via bounded-concurrency fan-out instead of silently truncating past 32 shards.
+#[tokio::test]
+async fn cycle42_get_dir_quota_reconciles_more_than_32_remote_grant_holders() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zulufs_common::{
+        DirQuota, GetDirQuotaReq, GetQuotaGrantStatusReq, GetQuotaGrantStatusResp,
+        PlacementRegisterShardReq, RpcOpCode, SetDirQuotaReq, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    };
+    use zulufs_meta::namespace::types::{QuotaRootLedger, encode_ino_key3};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct GrantStatusMock {
+        queried: Arc<AtomicUsize>,
+        node_secret: [u8; 32],
+    }
+
+    impl RpcHandler for GrantStatusMock {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send>,
+        > {
+            let queried = Arc::clone(&self.queried);
+            let node_secret = self.node_secret;
+            Box::pin(async move {
+                if ctx.header.op_code != RpcOpCode::NsGetQuotaGrantStatus as u16 {
+                    return Err(ZulufsError::UnsupportedOperation(
+                        "unexpected opcode".into(),
+                    ));
+                }
+                let (req_nonce_opt, inner_bytes): (Option<[u8; 16]>, Vec<u8>) =
+                    if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
+                        let (_role, _ts, req_nonce, inner) =
+                            zulufs_common::open_authenticated_payload_with_meta(
+                                &payload,
+                                ctx.header.op_code,
+                                ctx.header.auth_context(),
+                                zulufs_common::current_wall_ms(),
+                                zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                                |_role, _inner| Ok(node_secret),
+                            )?;
+                        (Some(req_nonce), inner.to_vec())
+                    } else {
+                        (None, payload.to_vec())
+                    };
+                let _req: GetQuotaGrantStatusReq = zulufs_common::decode_compact(&inner_bytes)?;
+                queried.fetch_add(1, Ordering::SeqCst);
+                let resp_bytes = zulufs_common::encode_compact(&GetQuotaGrantStatusResp {
+                    initialized: true,
+                    quota_epoch: 1,
+                    avail_bytes: 1_000,
+                    avail_inodes: 1,
+                    net_used_bytes: 0,
+                    net_used_inodes: 0,
+                    pending_recalls: Vec::new(),
+                })?;
+                if let Some(req_nonce) = req_nonce_opt {
+                    Ok(bytes::Bytes::from(
+                        zulufs_common::seal_authenticated_admin_response(
+                            &node_secret,
+                            zulufs_common::ControlAuthRole::ClusterNode,
+                            ctx.header.op_code,
+                            ctx.header.auth_context(),
+                            &req_nonce,
+                            2,
+                            &resp_bytes,
+                        ),
+                    ))
+                } else {
+                    Ok(bytes::Bytes::from(resp_bytes))
+                }
+            })
+        }
+    }
+
+    let kv = Arc::new(MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(0)],
+            host_placement: true,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 30_000,
+                split_threshold: 65_536,
+                trash_retention_ms: 60_000,
+            },
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 40,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::clone(&kv),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv.placement().is_leader() && srv.namespace_shard(HomeShardId(0)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+
+    let queried = Arc::new(AtomicUsize::new(0));
+    let mock_tcp = TcpTransport::new();
+    let mock_addr = mock_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(GrantStatusMock {
+                queried: Arc::clone(&queried),
+                node_secret: zulufs_common::default_node_auth_secret(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    const REMOTE_SHARDS: u16 = 40;
+    for sid in 1..=REMOTE_SHARDS {
+        srv.placement()
+            .register_shard(PlacementRegisterShardReq {
+                shard_id: HomeShardId(sid),
+                endpoints: vec![mock_addr.as_str().to_owned()],
+            })
+            .await
+            .unwrap();
+    }
+
+    let q40 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q40_fanout".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q40,
+        max_bytes: 1_000_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+
+    let k_key = zulufs_meta::namespace::types::encode_ino_key(b"K/", q40);
+    let mut qrec: DirQuota = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &k_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    qrec.used_bytes = 50_000;
+    qrec.used_inodes = 50;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &k_key,
+            &zulufs_common::encode_compact(&qrec).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut ledger = QuotaRootLedger {
+        quota_epoch: 1,
+        ..QuotaRootLedger::default()
+    };
+    for sid in 1..=REMOTE_SHARDS {
+        ledger.grants_by_shard.insert(HomeShardId(sid), (1_000, 1));
+    }
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_ino_key3(b"KL/", q40),
+            &zulufs_common::encode_compact(&ledger).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let got = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: q40 })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(
+        queried.load(Ordering::SeqCst),
+        usize::from(REMOTE_SHARDS),
+        "all 40 (> 32) remote grant holders must be queried without truncation"
+    );
+    assert_eq!(
+        got.used_bytes, 10_000,
+        "all 40 remote unused allowances (40 * 1000) must be subtracted from 50000"
+    );
+    assert_eq!(
+        got.used_inodes, 10,
+        "all 40 remote unused inode allowances (40 * 1) must be subtracted from 50"
+    );
+
+    mock_tcp.shutdown();
+    srv.shutdown().await;
+}

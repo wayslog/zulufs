@@ -8075,15 +8075,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let self_shard = self.fsm.config().home_shard;
         let mut adj_bytes: i128 = 0;
         let mut adj_inodes: i128 = 0;
-        const MAX_GET_DIR_QUOTA_REMOTE_FANOUT: usize = 32;
-        const GET_DIR_QUOTA_FANOUT_DEADLINE: Duration = Duration::from_millis(500);
-        const GET_DIR_QUOTA_PER_SHARD_TIMEOUT: Duration = Duration::from_millis(200);
+        const MAX_GET_DIR_QUOTA_CONCURRENCY: usize = 8;
+        const GET_DIR_QUOTA_FANOUT_DEADLINE: Duration = Duration::from_millis(1500);
+        const GET_DIR_QUOTA_PER_SHARD_TIMEOUT: Duration = Duration::from_millis(300);
         let remote_shards: Vec<zulufs_common::HomeShardId> = ledger
             .grants_by_shard
             .keys()
             .copied()
             .filter(|&sh| sh != self_shard)
-            .take(MAX_GET_DIR_QUOTA_REMOTE_FANOUT)
             .collect();
         if !remote_shards.is_empty() {
             let _fanout_permit = self.quota_query_fanout_sem.try_acquire().map_err(|_| {
@@ -8092,58 +8091,109 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 )
             })?;
             let fanout_deadline = Instant::now() + GET_DIR_QUOTA_FANOUT_DEADLINE;
-            for sh in remote_shards {
-                let Some(rem) = fanout_deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let rpc_timeout = rem.min(GET_DIR_QUOTA_PER_SHARD_TIMEOUT);
-                if let Ok(Ok(st)) = tokio::time::timeout(
-                    rpc_timeout,
-                    self.call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
-                        sh,
-                        RpcOpCode::NsGetQuotaGrantStatus,
-                        false,
-                        &zulufs_common::GetQuotaGrantStatusReq {
-                            quota_root_ino: req.dir_ino,
-                        },
-                    ),
-                )
-                .await
+            let mut join_set: tokio::task::JoinSet<(
+                zulufs_common::HomeShardId,
+                Option<zulufs_common::GetQuotaGrantStatusResp>,
+            )> = tokio::task::JoinSet::new();
+            let mut next_idx = 0usize;
+            while next_idx < remote_shards.len() || !join_set.is_empty() {
+                while join_set.len() < MAX_GET_DIR_QUOTA_CONCURRENCY
+                    && next_idx < remote_shards.len()
                 {
-                    let acked_for_sh = ledger.acked_recalls_by_shard.get(&sh);
-                    let applied_seq = ledger
-                        .applied_recall_seq_by_shard
-                        .get(&sh)
-                        .copied()
-                        .unwrap_or(0);
-                    let mut unapplied_rec_b = 0u64;
-                    let mut unapplied_rec_i = 0u64;
-                    let mut unapplied_ub: i128 = 0;
-                    let mut unapplied_ui: i128 = 0;
-                    for d in &st.pending_recalls {
-                        let already_applied = (d.recall_seq > 0 && d.recall_seq <= applied_seq)
-                            || acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
-                        if !already_applied {
-                            unapplied_rec_b = unapplied_rec_b.saturating_add(d.recalled_bytes);
-                            unapplied_rec_i = unapplied_rec_i.saturating_add(d.recalled_inodes);
-                            unapplied_ub =
-                                unapplied_ub.saturating_add(i128::from(d.net_unlimited_bytes));
-                            unapplied_ui =
-                                unapplied_ui.saturating_add(i128::from(d.net_unlimited_inodes));
+                    let Some(rem) = fanout_deadline.checked_duration_since(Instant::now()) else {
+                        join_set.abort_all();
+                        return Err(ZulufsError::Busy(
+                            "get_dir_quota cross-shard reconciliation deadline exceeded; retry"
+                                .into(),
+                        ));
+                    };
+                    let sh = remote_shards[next_idx];
+                    next_idx += 1;
+                    let rpc_timeout = rem.min(GET_DIR_QUOTA_PER_SHARD_TIMEOUT);
+                    let placement = Arc::clone(&self.placement);
+                    let transport = Arc::clone(&self.transport);
+                    let node_secret = self.node_secret;
+                    let dir_ino = req.dir_ino;
+                    join_set.spawn(async move {
+                        let res =
+                            tokio::time::timeout(
+                                rpc_timeout,
+                                Self::call_remote_shard_with::<
+                                    _,
+                                    zulufs_common::GetQuotaGrantStatusResp,
+                                >(
+                                    &placement,
+                                    &transport,
+                                    &node_secret,
+                                    sh,
+                                    RpcOpCode::NsGetQuotaGrantStatus,
+                                    false,
+                                    &zulufs_common::GetQuotaGrantStatusReq {
+                                        quota_root_ino: dir_ino,
+                                    },
+                                ),
+                            )
+                            .await;
+                        let st = match res {
+                            Ok(Ok(st)) => Some(st),
+                            _ => None,
+                        };
+                        (sh, st)
+                    });
+                }
+                let Some(rem) = fanout_deadline.checked_duration_since(Instant::now()) else {
+                    join_set.abort_all();
+                    return Err(ZulufsError::Busy(
+                        "get_dir_quota cross-shard reconciliation deadline exceeded; retry".into(),
+                    ));
+                };
+                match tokio::time::timeout(rem, join_set.join_next()).await {
+                    Ok(Some(Ok((sh, Some(st))))) => {
+                        let acked_for_sh = ledger.acked_recalls_by_shard.get(&sh);
+                        let applied_seq = ledger
+                            .applied_recall_seq_by_shard
+                            .get(&sh)
+                            .copied()
+                            .unwrap_or(0);
+                        let mut unapplied_rec_b = 0u64;
+                        let mut unapplied_rec_i = 0u64;
+                        let mut unapplied_ub: i128 = 0;
+                        let mut unapplied_ui: i128 = 0;
+                        for d in &st.pending_recalls {
+                            let already_applied = (d.recall_seq > 0 && d.recall_seq <= applied_seq)
+                                || acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
+                            if !already_applied {
+                                unapplied_rec_b = unapplied_rec_b.saturating_add(d.recalled_bytes);
+                                unapplied_rec_i = unapplied_rec_i.saturating_add(d.recalled_inodes);
+                                unapplied_ub =
+                                    unapplied_ub.saturating_add(i128::from(d.net_unlimited_bytes));
+                                unapplied_ui =
+                                    unapplied_ui.saturating_add(i128::from(d.net_unlimited_inodes));
+                            }
+                        }
+                        if st.initialized || !st.pending_recalls.is_empty() {
+                            let eff_avail_b = st.avail_bytes.saturating_add(unapplied_rec_b);
+                            let eff_avail_i = st.avail_inodes.saturating_add(unapplied_rec_i);
+                            let eff_ub = i128::from(st.net_used_bytes).saturating_add(unapplied_ub);
+                            let eff_ui =
+                                i128::from(st.net_used_inodes).saturating_add(unapplied_ui);
+                            // Accumulate signed adjustments across all remote shards in `i128` before
+                            // clamping once to `u64` so cross-shard `bounded <-> unlimited` transitions
+                            // never suffer premature per-shard saturation!
+                            adj_bytes = adj_bytes
+                                .saturating_add(eff_ub.saturating_sub(i128::from(eff_avail_b)));
+                            adj_inodes = adj_inodes
+                                .saturating_add(eff_ui.saturating_sub(i128::from(eff_avail_i)));
                         }
                     }
-                    if st.initialized || !st.pending_recalls.is_empty() {
-                        let eff_avail_b = st.avail_bytes.saturating_add(unapplied_rec_b);
-                        let eff_avail_i = st.avail_inodes.saturating_add(unapplied_rec_i);
-                        let eff_ub = i128::from(st.net_used_bytes).saturating_add(unapplied_ub);
-                        let eff_ui = i128::from(st.net_used_inodes).saturating_add(unapplied_ui);
-                        // Accumulate signed adjustments across all remote shards in `i128` before
-                        // clamping once to `u64` so cross-shard `bounded <-> unlimited` transitions
-                        // never suffer premature per-shard saturation!
-                        adj_bytes = adj_bytes
-                            .saturating_add(eff_ub.saturating_sub(i128::from(eff_avail_b)));
-                        adj_inodes = adj_inodes
-                            .saturating_add(eff_ui.saturating_sub(i128::from(eff_avail_i)));
+                    Ok(Some(Ok((_, None)))) | Ok(Some(Err(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        join_set.abort_all();
+                        return Err(ZulufsError::Busy(
+                            "get_dir_quota cross-shard reconciliation deadline exceeded; retry"
+                                .into(),
+                        ));
                     }
                 }
             }
