@@ -1020,6 +1020,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut revoked_flushed: Option<(u64, u32)> = None;
         let mut revoked_holder: Option<u64> = None;
         let mut mark_over_quota_pending_trim = false;
+        let mut forced_cap_freeze = false;
         for _attempt in 0..8 {
             let open_st = self
                 .fsm
@@ -1042,6 +1043,42 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 revoked_holder = Some(holder_session);
             }
 
+            let need_freeze = std::mem::take(&mut forced_cap_freeze)
+                || (req.trunc
+                    && self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+                        .await?
+                        .is_some_and(|a| {
+                            a.quota_root_ino.is_some()
+                                && (a.size > 0 || a.alloc_map.reserved_upper_bound() > 0)
+                        }));
+            let _stripe_guard = if need_freeze {
+                Some(
+                    self.write_cap_freeze_stripes[(req.inode_id.as_raw() as usize) & 63]
+                        .lock()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let frozen = if need_freeze {
+                match self.freeze_and_revoke_inodes(&[req.inode_id], 30_000).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.finish_revoked_buffer_on_error(
+                            req.inode_id,
+                            revoked_holder,
+                            revoked_flushed,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
             match self
                 .propose_quota_aware(NamespaceCmd::OpenWrite {
                     inode_id: req.inode_id,
@@ -1057,6 +1094,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
                     {
                         let _op_guard = self.lease_op_lock.lock().await;
                         let post_ms = self.leases.lock().now_mono_ms();
@@ -1064,7 +1103,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     }
                     return zulufs_common::decode_compact(&raw);
                 }
+                Err(ZulufsError::StaleHandle(ref msg))
+                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    forced_cap_freeze = true;
+                    continue;
+                }
                 Err(ZulufsError::QuotaExceeded(_)) if !req.trunc && revoked_flushed.is_some() => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
                     // Existing file `OpenWrite(!trunc)` must succeed at committed `attr.size`
                     // (`0` overdraft), clear `WriteBufferMode::Revoking`, and schedule tail-chunk
                     // trim on final writer close!
@@ -1075,6 +1122,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 Err(ZulufsError::LockConflict(msg))
                     if msg.starts_with("BUFFER_REVOKE_REQUIRED:") =>
                 {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
                     if let Some(sid_str) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = sid_str.parse::<u64>()
                     {
@@ -1122,6 +1171,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     return Err(ZulufsError::LockConflict(msg));
                 }
                 Err(e) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
                     self.finish_revoked_buffer_on_error(
                         req.inode_id,
                         revoked_holder,
@@ -1338,7 +1388,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok(has_over)
     }
 
-    async fn lock_write_cap_freeze_stripes<'a>(
+    pub(crate) async fn lock_write_cap_freeze_stripes<'a>(
         &'a self,
         inodes: &[InodeId],
     ) -> (
@@ -1354,6 +1404,52 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             guards.push(self.write_cap_freeze_stripes[idx].lock().await);
         }
         (indices, guards)
+    }
+
+    async fn freeze_and_revoke_inodes(
+        &self,
+        inodes: &[InodeId],
+        ttl_ms: u64,
+    ) -> zulufs_common::Result<Vec<(InodeId, u64)>> {
+        let mut frozen = Vec::with_capacity(inodes.len());
+        for &ino in inodes {
+            let freeze_until_ms = now_wall_ms().saturating_add(ttl_ms);
+            let raw_gen = match self
+                .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                    inode_id: ino,
+                    freeze_until_ms,
+                })
+                .await
+            {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    return Err(err);
+                }
+            };
+            let new_gen: u64 = match zulufs_common::decode_compact(&raw_gen) {
+                Ok(g) => g,
+                Err(err) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    return Err(err);
+                }
+            };
+            frozen.push((ino, freeze_until_ms));
+            if let Err(err) = self
+                .push_storage_write_cap_revoke(Some((ino, new_gen)), None, true)
+                .await
+            {
+                self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                return Err(err);
+            }
+        }
+        Ok(frozen)
+    }
+
+    async fn unfreeze_inodes_if_still_frozen(&self, frozen: &[(InodeId, u64)]) {
+        for &(ino, our_exp) in frozen {
+            self.unfreeze_if_still_frozen(Some((ino, our_exp))).await;
+        }
     }
 
     async fn session_inode_needs_freeze_on_expire(
@@ -1522,19 +1618,29 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if need_retry {
                         None
                     } else {
-                        self.propose_internal(NamespaceCmd::ExpireClientSession { session_id })
-                            .await?;
+                        match self
+                            .propose_internal(NamespaceCmd::ExpireClientSession { session_id })
+                            .await
                         {
-                            let mut leases = self.leases.lock();
-                            if leases
-                                .expiries_ms
-                                .get(&session_id)
-                                .is_some_and(|&exp| exp <= locked_now_ms)
-                            {
-                                leases.expiries_ms.remove(&session_id);
+                            Ok(_) => {
+                                let mut leases = self.leases.lock();
+                                if leases
+                                    .expiries_ms
+                                    .get(&session_id)
+                                    .is_some_and(|&exp| exp <= locked_now_ms)
+                                {
+                                    leases.expiries_ms.remove(&session_id);
+                                }
+                                Some(true)
                             }
+                            Err(ZulufsError::StaleHandle(ref msg))
+                                if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                            {
+                                revoked_inodes.clear();
+                                None
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Some(true)
                     }
                 };
                 if let Some(done) = commit_res {
@@ -1628,7 +1734,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok(Some((ino, freeze_until_ms)))
     }
 
-    async fn unfreeze_if_still_frozen(&self, frozen: Option<(InodeId, u64)>) {
+    pub(crate) async fn unfreeze_if_still_frozen(&self, frozen: Option<(InodeId, u64)>) {
         if let Some((ino, our_exp)) = frozen
             && m5_enterprise::load_inode_write_cap_freeze(self.kv.as_ref(), self.cfs, ino)
                 .await
@@ -1958,7 +2064,49 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         } else {
             (None, None)
         };
-        for _attempt in 0..6 {
+        let mut forced_cap_freeze = false;
+        for _attempt in 0..8 {
+            let need_freeze = std::mem::take(&mut forced_cap_freeze)
+                || if let Some(sz) = req.size {
+                    let cur_qr = m5_enterprise::load_inode_quota_reserved_bytes(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        req.inode_id,
+                    )
+                    .await
+                    .unwrap_or(0);
+                    self.fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+                        .await?
+                        .is_some_and(|a| a.quota_root_ino.is_some() && (sz < a.size || cur_qr > 0))
+                } else {
+                    false
+                };
+            let _stripe_guard = if need_freeze {
+                Some(
+                    self.write_cap_freeze_stripes[(req.inode_id.as_raw() as usize) & 63]
+                        .lock()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let frozen = if need_freeze {
+                match self.freeze_and_revoke_inodes(&[req.inode_id], 30_000).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.finish_revoked_buffer_on_error(
+                            req.inode_id,
+                            revoked_holder,
+                            revoked_flushed,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             match self
                 .propose_quota_aware(NamespaceCmd::Setattr {
                     req: req.clone(),
@@ -1968,8 +2116,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
                     let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
                     if req.size.is_some()
+                        && frozen.is_empty()
                         && let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
                             self.kv.as_ref(),
                             self.cfs,
@@ -2004,7 +2155,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     }
                     return Ok(attr);
                 }
+                Err(ZulufsError::StaleHandle(ref msg))
+                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    forced_cap_freeze = true;
+                }
                 Err(ZulufsError::LockConflict(msg)) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = rest.parse::<u64>()
                     {
@@ -2052,6 +2211,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     return Err(ZulufsError::LockConflict(msg));
                 }
                 Err(e) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
                     self.finish_revoked_buffer_on_error(
                         req.inode_id,
                         revoked_holder,
@@ -2772,7 +2932,48 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .unwrap_or(0);
         let (mut revoked_flushed, mut revoked_holder) =
             self.revoke_active_buffer_holder(req.inode_id).await?;
-        for _attempt in 0..6 {
+        let mut forced_cap_freeze = false;
+        for _attempt in 0..8 {
+            let need_freeze = std::mem::take(&mut forced_cap_freeze) || {
+                let cur_qr = m5_enterprise::load_inode_quota_reserved_bytes(
+                    self.kv.as_ref(),
+                    self.cfs,
+                    req.inode_id,
+                )
+                .await
+                .unwrap_or(0);
+                self.fsm
+                    .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+                    .await?
+                    .is_some_and(|a| {
+                        a.quota_root_ino.is_some() && (req.new_size < a.size || cur_qr > 0)
+                    })
+            };
+            let _stripe_guard = if need_freeze {
+                Some(
+                    self.write_cap_freeze_stripes[(req.inode_id.as_raw() as usize) & 63]
+                        .lock()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let frozen = if need_freeze {
+                match self.freeze_and_revoke_inodes(&[req.inode_id], 30_000).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.finish_revoked_buffer_on_error(
+                            req.inode_id,
+                            revoked_holder,
+                            revoked_flushed,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             match self
                 .propose_quota_aware(NamespaceCmd::Truncate {
                     req: req.clone(),
@@ -2782,12 +2983,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
-                    if let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
-                        self.kv.as_ref(),
-                        self.cfs,
-                        req.inode_id,
-                    )
-                    .await
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
+                    if frozen.is_empty()
+                        && let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            req.inode_id,
+                        )
+                        .await
                         && new_gen > prev_cap_gen
                     {
                         let _ = self
@@ -2800,7 +3004,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     }
                     return zulufs_common::decode_compact(&raw);
                 }
+                Err(ZulufsError::StaleHandle(ref msg))
+                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    forced_cap_freeze = true;
+                }
                 Err(ZulufsError::LockConflict(msg)) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    drop(_stripe_guard);
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = rest.parse::<u64>()
                     {
@@ -2848,6 +3060,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     return Err(ZulufsError::LockConflict(msg));
                 }
                 Err(e) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
                     self.finish_revoked_buffer_on_error(
                         req.inode_id,
                         revoked_holder,
@@ -3104,8 +3317,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .propose_local_rename_with_cap_revocation(
                         req.src_parent,
                         &req.src_name,
+                        req.dst_parent,
+                        &req.dst_name,
                         &src_dm,
                         &dst_dm,
+                        false,
                         cmd,
                     )
                     .await
@@ -4972,22 +5188,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn propose_local_rename_with_cap_revocation(
         &self,
         src_parent: InodeId,
         src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
         src_dm: &zulufs_common::DirMeta,
         dst_dm: &zulufs_common::DirMeta,
+        is_seal: bool,
         cmd: NamespaceCmd,
     ) -> zulufs_common::Result<Vec<u8>> {
         Box::pin(async move {
             let src_h16 = dir_name_hash16(src_name.as_bytes());
-            let mut forced_ino: Option<InodeId> = None;
-            for _attempt in 0..4u8 {
-                let mut frozen_ino: Option<(InodeId, u64)> = None;
-                let cand_ino = if let Some(ino) = forced_ino.take() {
-                    Some(ino)
-                } else if let Ok(Some(de)) = self
+            let dst_h16 = dir_name_hash16(dst_name.as_bytes());
+            let mut forced_inos: std::collections::BTreeSet<InodeId> =
+                std::collections::BTreeSet::new();
+            for _attempt in 0..6u8 {
+                let mut cand_set = forced_inos.clone();
+                if let Ok(Some(de)) = self
                     .kv
                     .get_dentry(self.cfs.dir_cf, src_parent, src_h16, src_name.as_bytes())
                     .await
@@ -4997,63 +5217,52 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .await
                     && attr.file_type == FileType::Regular
                     && (src_dm.quota_root_ino != dst_dm.quota_root_ino
-                        || attr.quota_root_ino != dst_dm.quota_root_ino)
+                        || attr.quota_root_ino != dst_dm.quota_root_ino
+                        || (is_seal && attr.quota_root_ino.is_some()))
                 {
-                    Some(de.inode_id)
-                } else {
-                    None
-                };
-                let _stripe_guard = if let Some(ino) = cand_ino {
-                    Some(
-                        self.write_cap_freeze_stripes[(ino.as_raw() as usize) & 63]
-                            .lock()
-                            .await,
-                    )
-                } else {
-                    None
-                };
-                if let Some(ino) = cand_ino {
-                    let freeze_until_ms = now_wall_ms().saturating_add(10_000);
-                    let raw_gen = self
-                        .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
-                            inode_id: ino,
-                            freeze_until_ms,
-                        })
-                        .await?;
-                    let new_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
-                    frozen_ino = Some((ino, freeze_until_ms));
-                    if let Err(err) = self
-                        .push_storage_write_cap_revoke(Some((ino, new_gen)), None, true)
-                        .await
-                    {
-                        self.unfreeze_if_still_frozen(frozen_ino).await;
-                        return Err(err);
-                    }
+                    cand_set.insert(de.inode_id);
                 }
+                if let Ok(Some(dst_de)) = self
+                    .kv
+                    .get_dentry(self.cfs.dir_cf, dst_parent, dst_h16, dst_name.as_bytes())
+                    .await
+                    && let Ok(Some(dst_attr)) = self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, dst_de.inode_id)
+                        .await
+                    && dst_attr.file_type == FileType::Regular
+                    && dst_attr.nlink <= 1
+                    && dst_attr.quota_root_ino.is_some()
+                {
+                    cand_set.insert(dst_de.inode_id);
+                }
+                let cands: Vec<InodeId> = cand_set.into_iter().collect();
+                let _stripe_guards = self.lock_write_cap_freeze_stripes(&cands).await;
+                let frozen = self.freeze_and_revoke_inodes(&cands, 30_000).await?;
                 match self.propose_quota_aware(cmd.clone()).await {
                     Ok(raw) => {
-                        self.unfreeze_if_still_frozen(frozen_ino).await;
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
                         return Ok(raw);
                     }
                     Err(ZulufsError::StaleHandle(ref msg))
                         if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
                     {
-                        self.unfreeze_if_still_frozen(frozen_ino).await;
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
                         if let Some(raw_id) = msg
                             .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
                             .and_then(|s| s.parse::<u64>().ok())
                         {
-                            forced_ino = Some(InodeId::from_raw(raw_id));
+                            forced_inos.insert(InodeId::from_raw(raw_id));
                         }
                     }
                     Err(e) => {
-                        self.unfreeze_if_still_frozen(frozen_ino).await;
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
                         return Err(e);
                     }
                 }
             }
             Err(ZulufsError::Busy(
-                "cross-quota rename write-capability revocation contended; retry".into(),
+                "local rename write-capability revocation contended; retry".into(),
             ))
         })
         .await
@@ -5728,52 +5937,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     },
                     None => NamespaceCmd::SealAndAtomicRename(req.clone()),
                 };
-                let tmp_ino_opt = self
-                    .kv
-                    .get_dentry(
-                        self.cfs.dir_cf,
-                        req.tmp_parent,
-                        src_h16,
-                        req.tmp_name.as_bytes(),
-                    )
-                    .await?
-                    .map(|de| de.inode_id);
-                let prev_cap_gen = match tmp_ino_opt {
-                    Some(ino) => {
-                        m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino)
-                            .await
-                            .unwrap_or(0)
-                    }
-                    None => 0,
-                };
                 match self
                     .propose_local_rename_with_cap_revocation(
                         req.tmp_parent,
                         &req.tmp_name,
+                        req.dst_parent,
+                        &req.dst_name,
                         &src_dm,
                         &dst_dm,
+                        true,
                         cmd,
                     )
                     .await
                 {
                     Ok(raw) => {
                         let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
-                        if let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
-                            self.kv.as_ref(),
-                            self.cfs,
-                            attr.inode_id,
-                        )
-                        .await
-                            && new_gen > prev_cap_gen
-                        {
-                            let _ = self
-                                .push_storage_write_cap_revoke(
-                                    Some((attr.inode_id, new_gen)),
-                                    None,
-                                    false,
-                                )
-                                .await;
-                        }
                         {
                             let _op_guard = self.lease_op_lock.lock().await;
                             let now_ms = self.ensure_term_seeded().await?;
@@ -7574,9 +7752,60 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             req.item.op,
             zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot { .. }
         );
-        let _ = self
-            .propose_internal(NamespaceCmd::ApplyOutboxOp(req))
-            .await?;
+        let pre_target_ino = match req.item.op {
+            zulufs_common::CrossShardOutboxOp::DecrementNlink { inode_id, .. }
+            | zulufs_common::CrossShardOutboxOp::RollbackIncrementNlink { inode_id, .. } => {
+                Some(inode_id)
+            }
+            _ => None,
+        };
+        let mut forced_inos: std::collections::BTreeSet<InodeId> =
+            std::collections::BTreeSet::new();
+        let mut applied = false;
+        for _attempt in 0..4u8 {
+            let mut cand_set = forced_inos.clone();
+            if let Some(ino) = pre_target_ino
+                && let Ok(Some(attr)) = self.fsm.load_inode(self.kv.as_ref(), self.cfs, ino).await
+                && attr.file_type == FileType::Regular
+                && attr.nlink <= 1
+                && attr.quota_root_ino.is_some()
+            {
+                cand_set.insert(ino);
+            }
+            let cands: Vec<InodeId> = cand_set.into_iter().collect();
+            let _stripe_guards = self.lock_write_cap_freeze_stripes(&cands).await;
+            let frozen = self.freeze_and_revoke_inodes(&cands, 30_000).await?;
+            match self
+                .propose_internal(NamespaceCmd::ApplyOutboxOp(req.clone()))
+                .await
+            {
+                Ok(_) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    applied = true;
+                    break;
+                }
+                Err(ZulufsError::StaleHandle(ref msg))
+                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    if let Some(raw_id) = msg
+                        .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        forced_inos.insert(InodeId::from_raw(raw_id));
+                    }
+                }
+                Err(e) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    return Err(e);
+                }
+            }
+        }
+        if !applied {
+            return Err(ZulufsError::Busy(
+                "apply_outbox_op write-capability revocation contended; retry".into(),
+            ));
+        }
         if is_qroot_op {
             self.ensure_shard_write_cap_epoch_pushed(true).await?;
         }
@@ -12133,7 +12362,72 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::PurgeTrashReq,
     ) -> zulufs_common::Result<zulufs_common::PurgeTrashResp> {
         let targeted_single = req.op_id.is_some();
-        let raw = self.propose_internal(NamespaceCmd::PurgeTrash(req)).await?;
+        let self_shard = self.fsm.config().home_shard;
+        let mut forced_inos: std::collections::BTreeSet<InodeId> =
+            std::collections::BTreeSet::new();
+        let mut raw_opt: Option<Vec<u8>> = None;
+        for _attempt in 0..64u8 {
+            let mut cand_set = forced_inos.clone();
+            let op_ids: Vec<u64> = if let Some(op_id) = req.op_id {
+                vec![op_id]
+            } else {
+                self.fsm
+                    .expired_trash_op_ids(now_wall_ms().saturating_add(5_000))
+                    .into_iter()
+                    .map(|(_, op_id)| op_id)
+                    .take(256)
+                    .collect()
+            };
+            for op_id in op_ids {
+                if let Ok(Some(raw_rec)) = self
+                    .kv
+                    .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
+                    .await
+                    && let Ok(rec) = schema::decode_persisted_trash_record(&raw_rec)
+                    && rec.inode_id.home_shard() == self_shard
+                    && rec.file_type == FileType::Regular
+                    && let Ok(Some(attr)) = self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+                        .await
+                    && attr.nlink <= 1
+                    && attr.quota_root_ino.is_some()
+                {
+                    cand_set.insert(rec.inode_id);
+                }
+            }
+            let cands: Vec<InodeId> = cand_set.into_iter().collect();
+            let _stripe_guards = self.lock_write_cap_freeze_stripes(&cands).await;
+            let frozen = self.freeze_and_revoke_inodes(&cands, 30_000).await?;
+            match self
+                .propose_internal(NamespaceCmd::PurgeTrash(req.clone()))
+                .await
+            {
+                Ok(raw) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    raw_opt = Some(raw);
+                    break;
+                }
+                Err(ZulufsError::StaleHandle(ref msg))
+                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    if let Some(raw_id) = msg
+                        .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        forced_inos.insert(InodeId::from_raw(raw_id));
+                    }
+                }
+                Err(e) => {
+                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                    return Err(e);
+                }
+            }
+        }
+        let raw = raw_opt.ok_or_else(|| {
+            ZulufsError::Busy("purge_trash write-capability revocation contended; retry".into())
+        })?;
         let resp: zulufs_common::PurgeTrashResp = zulufs_common::decode_compact(&raw)?;
         if resp.purged > 0 {
             let _ = self.run_outbox_delivery_pass().await;

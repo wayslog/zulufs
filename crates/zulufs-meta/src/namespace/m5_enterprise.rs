@@ -2599,6 +2599,16 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
                 if attr.nlink == 0 {
+                    if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+                        crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                            kv,
+                            cfs,
+                            batch,
+                            attr.inode_id,
+                            ts_ms,
+                        )
+                        .await?;
+                    }
                     let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, &attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
@@ -2649,6 +2659,17 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                         attr.nlink = attr.nlink.saturating_sub(1);
                         attr.ctime_ns = now_ns;
                         if attr.nlink == 0 {
+                            if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some()
+                            {
+                                crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                                    kv,
+                                    cfs,
+                                    batch,
+                                    attr.inode_id,
+                                    ts_ms,
+                                )
+                                .await?;
+                            }
                             let qroot = attr.quota_root_ino.take();
                             fsm.stage_inode(cfs, batch, &attr)?;
                             retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
@@ -3763,6 +3784,16 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
                 if prev_nlink > 0 && attr.nlink == 0 {
+                    if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+                        crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                            kv,
+                            cfs,
+                            batch,
+                            attr.inode_id,
+                            ts_ms,
+                        )
+                        .await?;
+                    }
                     let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, attr).await?;

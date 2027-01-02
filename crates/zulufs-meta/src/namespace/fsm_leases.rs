@@ -203,6 +203,25 @@ fn reserved_bytes_fully_charged(attr: &InodeAttr) -> bool {
 /// Applies an `O(1)` shrink or expand on `attr` (`0` foreground storage RPCs, `ADR-0009`),
 /// trimming `alloc_map` on shrink, preserving `pending_zero_offset` across expand, and staging
 /// async `Graveyard` `DeleteChunkIfSeqLt` + boundary `TruncateBoundaryChunk` tasks.
+pub(crate) async fn require_and_clear_write_cap_freeze<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    inode_id: InodeId,
+    ts_ms: u64,
+) -> Result<()> {
+    match load_inode_write_cap_freeze(kv, cfs, inode_id).await? {
+        Some(exp_ms) if ts_ms < exp_ms => {
+            clear_inode_write_cap_freeze(cfs, batch, inode_id);
+            Ok(())
+        }
+        _ => Err(ZulufsError::StaleHandle(format!(
+            "WRITE_CAP_REVOKE_REQUIRED:{}",
+            inode_id.as_raw()
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_truncate_inner<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -217,6 +236,7 @@ async fn apply_truncate_inner<K: KvEngine>(
     open_st_dirty: &mut bool,
     quota_base_size: u64,
     new_size: u64,
+    ts_ms: u64,
     now_ns: i64,
 ) -> Result<(zulufs_common::InodeTruncateFence, u64)> {
     if attr.file_type != FileType::Regular {
@@ -357,7 +377,11 @@ async fn apply_truncate_inner<K: KvEngine>(
         stage_inode_quota_reserved_bytes(cfs, batch, attr.inode_id, new_qr);
     }
     if new_size < old_size || (attr.quota_root_ino.is_some() && new_qr < cur_qr) {
-        let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
+        if attr.quota_root_ino.is_some() {
+            require_and_clear_write_cap_freeze(kv, cfs, batch, attr.inode_id, ts_ms).await?;
+        } else {
+            let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
+        }
     }
     // Clear fence once quota succeeds on shrink OR expand (all reserved chunks are either trimmed
     // or fully covered and charged).
@@ -856,6 +880,17 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 dst_attr.nlink = dst_attr.nlink.saturating_sub(1);
                 dst_attr.ctime_ns = now_ns;
                 if dst_attr.nlink == 0 {
+                    if dst_attr.file_type == FileType::Regular && dst_attr.quota_root_ino.is_some()
+                    {
+                        require_and_clear_write_cap_freeze(
+                            kv,
+                            cfs,
+                            batch,
+                            dst_attr.inode_id,
+                            ts_ms,
+                        )
+                        .await?;
+                    }
                     let qroot = dst_attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, &dst_attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
@@ -1316,6 +1351,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     &mut _open_st_dirty,
                     quota_base_size,
                     0,
+                    ts_ms,
                     now_ns,
                 )
                 .await?;
@@ -1883,6 +1919,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     &mut open_st_dirty,
                     quota_base_size,
                     sz,
+                    ts_ms,
                     now_ns,
                 )
                 .await?;
@@ -1969,6 +2006,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 &mut open_st_dirty,
                 quota_base_size,
                 req.new_size,
+                ts_ms,
                 now_ns,
             )
             .await?;
@@ -2539,27 +2577,24 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
                 if let Some(mut attr) = fsm.load_inode(kv, cfs, *ino).await? {
                     if attr.nlink == 0 && !open_st.has_any_open() {
-                        let freeze_exp = load_inode_write_cap_freeze(kv, cfs, *ino).await?;
-                        let was_frozen = freeze_exp.is_some_and(|exp_ms| ts_ms < exp_ms);
-                        if freeze_exp.is_some() {
-                            clear_inode_write_cap_freeze(cfs, batch, *ino);
-                        }
                         let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
-                        stage_inode_quota_reserved_bytes(cfs, batch, *ino, 0);
-                        if !was_frozen && (had_writer || cur_qr > 0) {
-                            let _ = bump_inode_write_cap_gen(kv, cfs, batch, *ino).await?;
+                        if had_writer || cur_qr > 0 {
+                            require_and_clear_write_cap_freeze(kv, cfs, batch, *ino, ts_ms).await?;
                         }
+                        stage_inode_quota_reserved_bytes(cfs, batch, *ino, 0);
                         // Unlinked OrphanInode whose final handle just expired: pass the untrimmed
                         // `attr` straight to `GraveyardInode` so all allocated chunks and
                         // `historical_chains` tombstones are reclaimed in one unified pass!
                         enqueue_graveyard(cfs, batch, &attr)?;
                     } else if had_writer && remaining_writers == 0 {
-                        let freeze_exp = load_inode_write_cap_freeze(kv, cfs, *ino).await?;
-                        let was_frozen = freeze_exp.is_some_and(|exp_ms| ts_ms < exp_ms);
-                        if freeze_exp.is_some() {
+                        let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
+                        let kept = aligned_chunks_ceil(attr.size);
+                        let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
+                        if cur_qr > 0 || has_over || attr.quota_root_ino.is_some() {
+                            require_and_clear_write_cap_freeze(kv, cfs, batch, *ino, ts_ms).await?;
+                        } else if load_inode_write_cap_freeze(kv, cfs, *ino).await?.is_some() {
                             clear_inode_write_cap_freeze(cfs, batch, *ino);
                         }
-                        let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
                         if cur_qr > 0 {
                             let _ = release_inode_quota_reservation_cached(
                                 fsm,
@@ -2576,11 +2611,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             .await?;
                             counters_dirty = true;
                         }
-                        if !was_frozen && (cur_qr > 0 || attr.quota_root_ino.is_some()) {
-                            let _ = bump_inode_write_cap_gen(kv, cfs, batch, *ino).await?;
-                        }
-                        let kept = aligned_chunks_ceil(attr.size);
-                        let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
                         let has_partial_tail =
                             attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
                         attr.data_generation = attr.data_generation.saturating_add(1);
@@ -3393,6 +3423,10 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                 }
             }
         }
+        let has_over_seal = has_tail_over_reserved(&attr.alloc_map, kept);
+        if cur_qr > 0 || (has_over_seal && attr.quota_root_ino.is_some()) {
+            require_and_clear_write_cap_freeze(kv, cfs, batch, attr.inode_id, ts_ms).await?;
+        }
         if cur_qr > 0 {
             cur_qr = release_inode_quota_reservation_cached(
                 fsm,
@@ -3407,9 +3441,6 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                 0,
             )
             .await?;
-            if attr.quota_root_ino.is_some() {
-                let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
-            }
         }
         attr.data_generation = attr.data_generation.saturating_add(1);
     }

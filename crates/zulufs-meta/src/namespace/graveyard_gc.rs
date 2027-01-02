@@ -1163,37 +1163,27 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         Err(_) => continue,
                     }
                 }
-                let mut target_cap_gen = crate::namespace::m5_enterprise::load_inode_write_cap_gen(
-                    kv.as_ref(),
-                    cfs,
-                    chunk_id.inode_id,
-                )
-                .await
-                .unwrap_or(0);
-                if target_cap_gen == 0 {
-                    let freeze_until_ms = current_wall_ms().saturating_add(30_000);
-                    let raw_gen = ns
-                        .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
-                            inode_id: chunk_id.inode_id,
-                            freeze_until_ms,
-                        })
-                        .await?;
-                    target_cap_gen = zulufs_common::decode_compact(&raw_gen)?;
-                    let _ = ns
-                        .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap {
-                            inode_id: chunk_id.inode_id,
-                        })
-                        .await;
-                }
-                if ns
+                let (_stripe_idx, _stripe_guards) =
+                    ns.lock_write_cap_freeze_stripes(&[chunk_id.inode_id]).await;
+                let freeze_until_ms = current_wall_ms().saturating_add(30_000);
+                let raw_gen = ns
+                    .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                        inode_id: chunk_id.inode_id,
+                        freeze_until_ms,
+                    })
+                    .await?;
+                let new_cap_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
+                let revoke_res = ns
                     .push_storage_write_cap_revoke(
-                        Some((chunk_id.inode_id, target_cap_gen)),
+                        Some((chunk_id.inode_id, new_cap_gen)),
                         None,
                         true,
                     )
-                    .await
-                    .is_err()
-                {
+                    .await;
+                ns.unfreeze_if_still_frozen(Some((chunk_id.inode_id, freeze_until_ms)))
+                    .await;
+                drop(_stripe_guards);
+                if revoke_res.is_err() {
                     continue;
                 }
                 let del_res = match send_storage_delete(

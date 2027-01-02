@@ -8261,3 +8261,222 @@ async fn cycle36_asymmetric_write_cap_scoped_peer_auth_and_session_expiry_revoca
     meta.shutdown().await;
     drop(dirs);
 }
+
+/// Cycle 37 E2E regression:
+/// Verifies that unexpired `WriteCapToken`s minted before:
+/// 1. rename overwrite (`rename(src, dst)` over finite-quota `dst`),
+/// 2. same-quota `seal_and_atomic_rename` with reserved bytes,
+/// 3. `truncate(0)` on a finite-quota file,
+/// 4. `purge_trash` on a trashed finite-quota file
+/// are all revoked on storage targets BEFORE quota refund and rejected with `PermissionDenied`
+/// on direct storage replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle37_pre_refund_write_cap_revocation_on_rename_overwrite_seal_truncate_and_purge_trash()
+{
+    use zulufs_common::{
+        AllocView, ChainEpoch, ChainId, ChunkVersion, PurgeTrashReq, ReserveChunksV2Req, RpcOpCode,
+        SealAndAtomicRenameReq, StorageWriteChunkReq, WIRE_FLAG_HAS_WRITE_CAP, WIRE_FLAG_MUTATING,
+        WireFrameHeader, WriteCapToken,
+    };
+    use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 60_000, Duration::from_secs(3600))
+            .await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
+        .await
+        .unwrap();
+    let tcp = Arc::new(TcpTransport::new());
+    let tr = Arc::new(DualModeTransport::tcp_only(
+        Arc::clone(&tcp),
+        DualModeConfig::default(),
+    ));
+    let (ct, _) = cluster.meta.placement().fsm().snapshot_chain_table();
+
+    let qdir = client
+        .mkdir(InodeId::ROOT, "c37_e2e_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 64,
+    })
+    .await
+    .unwrap();
+
+    let replay_cap = |cap: &WriteCapToken, attr: &zulufs_common::InodeAttr, req_id: u64| {
+        let tr = Arc::clone(&tr);
+        let ct = ct.clone();
+        let meta = Arc::clone(&cluster.meta);
+        let cap = *cap;
+        let attr = attr.clone();
+        async move {
+            let view: AllocView = meta
+                .placement()
+                .fsm()
+                .get_alloc_view(attr.stripe_seed.alloc_view_id)
+                .unwrap();
+            let chain: ChainId = attr.stripe_seed.resolve_chain(0, &view);
+            let entry = ct.chains.get(&chain).unwrap();
+            let head_ep =
+                EndpointAddr::from(ct.targets.get(&entry.members[0]).unwrap().endpoint.as_str());
+            let chunk0 = ChunkId::new(attr.inode_id, 0);
+            let data = vec![0xE7u8; 4096];
+            let body = zulufs_common::encode_compact(&StorageWriteChunkReq {
+                chain_id: chain,
+                chain_epoch: entry.chain_epoch,
+                chunk_id: chunk0,
+                offset: 0,
+                len: data.len() as u32,
+                truncate_seq: 0,
+                min_valid_truncate_seq: 0,
+                commit_immediately: true,
+                stream_id: 0,
+                stream_base_offset: None,
+                checksums: zulufs_common::WireWriteChecksums {
+                    head_edge_crc32c: None,
+                    interior_block_crc32c: vec![zulufs_common::crc32c_block_4k(&data)],
+                    tail_edge_crc32c: None,
+                },
+                inline_data: Some(data),
+                rma_window: None,
+            })
+            .unwrap();
+            let framed = zulufs_common::prepend_write_cap(&cap, &body);
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::StorageWriteChunk as u16,
+                WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_WRITE_CAP,
+                req_id,
+                ChainEpoch(entry.chain_epoch.0),
+                ChunkVersion::ZERO,
+                0,
+                framed.len() as u32,
+            )
+            .with_chain_scope(chain, entry.chain_epoch, false);
+            tr.call_rpc(&head_ep, hdr, bytes::Bytes::from(framed)).await
+        }
+    };
+
+    // 1. Rename overwrite revokes overwritten `dst`'s unexpired WriteCapToken.
+    let (_fh_src, _src_attr) = client
+        .create(qdir, "ren_src.bin", 0o644, None)
+        .await
+        .unwrap();
+    let (_fh_dst, dst_attr) = client
+        .create(qdir, "ren_dst.bin", 0o644, None)
+        .await
+        .unwrap();
+    let dst_cap = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: dst_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    client
+        .rename(qdir, "ren_src.bin", qdir, "ren_dst.bin")
+        .await
+        .unwrap();
+    let err = replay_cap(&dst_cap, &dst_attr, 37_101).await.unwrap_err();
+    assert!(
+        matches!(err, ZulufsError::PermissionDenied(ref m) if m.contains("write capability revoked for inode")),
+        "rename overwrite must revoke dst write cap, got {err:?}"
+    );
+
+    // 2. Same-quota SealAndAtomicRename revokes `.tmp`'s unexpired WriteCapToken.
+    let (fh_tmp, tmp_attr) = client.create(qdir, "seal.tmp", 0o644, None).await.unwrap();
+    let tmp_cap = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: tmp_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(8192),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    s0.seal_and_atomic_rename(SealAndAtomicRenameReq {
+        tmp_parent: qdir,
+        tmp_name: "seal.tmp".into(),
+        dst_parent: qdir,
+        dst_name: "seal.final".into(),
+        session_id: client.session().session_id(),
+        handle_id: fh_tmp.handle_id,
+        final_size: 4096,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
+    let err = replay_cap(&tmp_cap, &tmp_attr, 37_102).await.unwrap_err();
+    assert!(
+        matches!(err, ZulufsError::PermissionDenied(ref m) if m.contains("write capability revoked for inode")),
+        "same-quota seal_and_atomic_rename must revoke tmp write cap, got {err:?}"
+    );
+
+    // 3. Truncate(0) revokes the file's unexpired WriteCapToken.
+    let (_fh_tr, tr_attr) = client.create(qdir, "trunc.bin", 0o644, None).await.unwrap();
+    let tr_cap = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: tr_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    client.truncate(tr_attr.inode_id, 0).await.unwrap();
+    let err = replay_cap(&tr_cap, &tr_attr, 37_103).await.unwrap_err();
+    assert!(
+        matches!(err, ZulufsError::PermissionDenied(ref m) if m.contains("write capability revoked for inode")),
+        "truncate(0) must revoke write cap, got {err:?}"
+    );
+
+    // 4. PurgeTrash revokes a trashed file's unexpired WriteCapToken.
+    let (_fh_pt, pt_attr) = client.create(qdir, "trash.bin", 0o644, None).await.unwrap();
+    let pt_cap = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: pt_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    client.unlink(qdir, "trash.bin").await.unwrap();
+    let op_id = s0
+        .list_trash()
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|e| e.inode_id == pt_attr.inode_id)
+        .expect("trashed file must be in trash")
+        .op_id;
+    let purged = s0
+        .purge_trash(PurgeTrashReq { op_id: Some(op_id) })
+        .await
+        .unwrap()
+        .purged;
+    assert_eq!(purged, 1);
+    let err = replay_cap(&pt_cap, &pt_attr, 37_104).await.unwrap_err();
+    assert!(
+        matches!(err, ZulufsError::PermissionDenied(ref m) if m.contains("write capability revoked for inode")),
+        "purge_trash must revoke trashed file's write cap, got {err:?}"
+    );
+
+    tcp.shutdown();
+    client.shutdown();
+    cluster.shutdown().await;
+}

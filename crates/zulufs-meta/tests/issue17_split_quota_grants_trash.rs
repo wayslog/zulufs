@@ -30504,6 +30504,25 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
             .used_bytes,
         96 * 1024
     );
+    for a in &f2 {
+        let freeze_wr = s0
+            .raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::FreezeInodeWriteCap {
+                    inode_id: a.inode_id,
+                    freeze_until_ms: 10_000,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(freeze_wr.data, MetaRaftResponse::Ok(_)),
+            "FreezeInodeWriteCap failed: {:?}",
+            freeze_wr.data
+        );
+    }
     let wr = s0
         .raft()
         .client_write(MetaRaftRequest {
@@ -38131,6 +38150,539 @@ async fn cycle36_expire_client_session_fails_closed_before_refund_when_revoke_de
             .is_none(),
         "CF/ freeze marker must be cleared after session expiry commits"
     );
+
+    target_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Cycle 37 regression:
+/// Verifies fail-closed pre-refund write-cap revocation across all remaining metadata refund paths:
+/// 1. Rename overwrite (`rename(src, dst)` over finite-quota `dst`),
+/// 2. `truncate(0)` on a finite-quota file with active reservation,
+/// 3. Same-quota `seal_and_atomic_rename` with active reservation,
+/// 4. Cross-shard `apply_outbox_op(DecrementNlink)` on a finite-quota regular file,
+/// 5. `purge_trash` on a trashed finite-quota regular file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle37_pre_refund_revocation_fail_closed_across_rename_overwrite_truncate_seal_outbox_and_purge_trash()
+ {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_common::{
+        ApplyOutboxOpReq, CrossShardOutboxItem, CrossShardOutboxOp, GetattrReq, PurgeTrashReq,
+        RegisterTargetReq, RenameReq, ReserveChunksV2Req, RpcOpCode, SealAndAtomicRenameReq,
+        StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId, TruncateReq, UnlinkReq,
+        default_node_auth_secret, derive_meta_storage_verifying_key,
+    };
+    use zulufs_meta::namespace::types::{PREFIX_INODE_WRITE_CAP_FREEZE, encode_ino_key3};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct RecordingRevokeHandler {
+        meta_vk: [u8; 32],
+        dest_tid: TargetId,
+        fail_revoke: Arc<AtomicBool>,
+        revoked_inos: Arc<parking_lot::Mutex<Vec<(InodeId, u64)>>>,
+    }
+    impl RpcHandler for RecordingRevokeHandler {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let fail = self.fail_revoke.load(Ordering::Acquire);
+            let meta_vk = self.meta_vk;
+            let dest_tid = self.dest_tid;
+            let revoked_inos = Arc::clone(&self.revoked_inos);
+            Box::pin(async move {
+                if ctx.header.op_code != RpcOpCode::StorageRevokeWriteCap as u16 {
+                    return Err(ZulufsError::UnsupportedOperation(
+                        "unexpected opcode".into(),
+                    ));
+                }
+                if fail {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected revoke failure".into(),
+                    ));
+                }
+                let (_sender, _ts, _nonce, inner) = zulufs_common::open_storage_peer_payload(
+                    &payload,
+                    ctx.header.op_code,
+                    ctx.header.auth_context(),
+                    dest_tid,
+                    zulufs_common::current_wall_ms(),
+                    zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                    |sender| match sender {
+                        zulufs_common::StoragePeerSender::Meta => Ok(meta_vk),
+                        other => Err(ZulufsError::PermissionDenied(format!(
+                            "expected Meta sender, got {other:?}"
+                        ))),
+                    },
+                )?;
+                let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
+                if let Some((ino, cap_gen)) = req.inode_min_cap_gen {
+                    revoked_inos.lock().push((ino, cap_gen));
+                }
+                zulufs_common::encode_compact_bytes(&StorageRevokeWriteCapResp { applied: true })
+            })
+        }
+    }
+
+    let kv = Arc::new(MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(0)],
+            host_placement: true,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 30_000,
+                split_threshold: 65_536,
+                trash_retention_ms: 60_000,
+            },
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 40,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::clone(&kv),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv.placement().is_leader() && srv.namespace_shard(HomeShardId(0)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+
+    let fail_revoke = Arc::new(AtomicBool::new(false));
+    let revoked_inos = Arc::new(parking_lot::Mutex::new(Vec::<(InodeId, u64)>::new()));
+    let target_tcp = TcpTransport::new();
+    let target_ep = target_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(RecordingRevokeHandler {
+                meta_vk: derive_meta_storage_verifying_key(&default_node_auth_secret()),
+                dest_tid: TargetId(1),
+                fail_revoke: Arc::clone(&fail_revoke),
+                revoked_inos: Arc::clone(&revoked_inos),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: zulufs_common::HostId(1),
+            rack_id: zulufs_common::RackId(1),
+            endpoint: target_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c37_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 64,
+    })
+    .await
+    .unwrap();
+
+    let cf_absent = |ino: InodeId| {
+        let kv = Arc::clone(&kv);
+        let cf = s0.cfs().state_cf;
+        async move {
+            kv.get(cf, &encode_ino_key3(PREFIX_INODE_WRITE_CAP_FREEZE, ino))
+                .await
+                .unwrap()
+                .is_none()
+        }
+    };
+
+    // 1. Rename overwrite of finite-quota regular `dst`.
+    let src_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "ren_src.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_001,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let dst_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "ren_dst.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_001,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: dst_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    fail_revoke.store(true, Ordering::Release);
+    assert!(
+        s0.rename(RenameReq {
+            src_parent: q_dir,
+            src_name: "ren_src.bin".into(),
+            dst_parent: q_dir,
+            dst_name: "ren_dst.bin".into(),
+        })
+        .await
+        .is_err(),
+        "rename overwrite must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert!(cf_absent(dst_f.inode_id).await);
+    assert_eq!(
+        s0.lookup(LookupReq {
+            parent: q_dir,
+            name: "ren_dst.bin".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        dst_f.inode_id
+    );
+    fail_revoke.store(false, Ordering::Release);
+    revoked_inos.lock().clear();
+    s0.rename(RenameReq {
+        src_parent: q_dir,
+        src_name: "ren_src.bin".into(),
+        dst_parent: q_dir,
+        dst_name: "ren_dst.bin".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        revoked_inos
+            .lock()
+            .iter()
+            .any(|(ino, g)| *ino == dst_f.inode_id && *g >= 1),
+        "rename overwrite must revoke dst inode write cap"
+    );
+    assert_eq!(
+        s0.lookup(LookupReq {
+            parent: q_dir,
+            name: "ren_dst.bin".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        src_f.inode_id
+    );
+    assert!(cf_absent(dst_f.inode_id).await);
+
+    // 2. Truncate(0) on finite-quota file with reservation.
+    let tr_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "trunc.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_002,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: tr_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    fail_revoke.store(true, Ordering::Release);
+    assert!(
+        s0.truncate(TruncateReq {
+            inode_id: tr_f.inode_id,
+            new_size: 0,
+        })
+        .await
+        .is_err(),
+        "truncate must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert!(cf_absent(tr_f.inode_id).await);
+    fail_revoke.store(false, Ordering::Release);
+    revoked_inos.lock().clear();
+    s0.truncate(TruncateReq {
+        inode_id: tr_f.inode_id,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+    assert!(
+        revoked_inos
+            .lock()
+            .iter()
+            .any(|(ino, g)| *ino == tr_f.inode_id && *g >= 1),
+        "truncate must revoke inode write cap"
+    );
+    assert!(cf_absent(tr_f.inode_id).await);
+
+    // 3. Same-quota SealAndAtomicRename with reservation.
+    let seal_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "seal.tmp".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_003,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: seal_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(8192),
+        })
+        .await
+        .unwrap();
+    fail_revoke.store(true, Ordering::Release);
+    assert!(
+        s0.seal_and_atomic_rename(SealAndAtomicRenameReq {
+            tmp_parent: q_dir,
+            tmp_name: "seal.tmp".into(),
+            dst_parent: q_dir,
+            dst_name: "seal.final".into(),
+            session_id: 37_003,
+            handle_id: 1,
+            final_size: 4096,
+            observed_truncate_seq: 0,
+        })
+        .await
+        .is_err(),
+        "seal_and_atomic_rename must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert!(cf_absent(seal_f.inode_id).await);
+    fail_revoke.store(false, Ordering::Release);
+    revoked_inos.lock().clear();
+    let sealed = s0
+        .seal_and_atomic_rename(SealAndAtomicRenameReq {
+            tmp_parent: q_dir,
+            tmp_name: "seal.tmp".into(),
+            dst_parent: q_dir,
+            dst_name: "seal.final".into(),
+            session_id: 37_003,
+            handle_id: 1,
+            final_size: 4096,
+            observed_truncate_seq: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sealed.inode_id, seal_f.inode_id);
+    assert!(
+        revoked_inos
+            .lock()
+            .iter()
+            .any(|(ino, g)| *ino == seal_f.inode_id && *g >= 1),
+        "seal_and_atomic_rename must revoke tmp inode write cap"
+    );
+    assert!(cf_absent(seal_f.inode_id).await);
+
+    // 4. Cross-shard ApplyOutboxOp(DecrementNlink) on finite-quota regular file.
+    let ob_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "outbox_dec.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_004,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: ob_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    let dec_req = ApplyOutboxOpReq {
+        item: CrossShardOutboxItem {
+            op_id: 37_900_001,
+            target_shard: HomeShardId(0),
+            op: CrossShardOutboxOp::DecrementNlink {
+                inode_id: ob_f.inode_id,
+                quota_root_ino: Some(q_dir),
+            },
+        },
+        sender_acked_watermark: None,
+    };
+    fail_revoke.store(true, Ordering::Release);
+    assert!(
+        s0.apply_outbox_op(dec_req.clone()).await.is_err(),
+        "apply_outbox_op(DecrementNlink) must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert!(cf_absent(ob_f.inode_id).await);
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: ob_f.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .nlink,
+        1
+    );
+    fail_revoke.store(false, Ordering::Release);
+    revoked_inos.lock().clear();
+    s0.apply_outbox_op(dec_req).await.unwrap();
+    assert!(
+        revoked_inos
+            .lock()
+            .iter()
+            .any(|(ino, g)| *ino == ob_f.inode_id && *g >= 1),
+        "apply_outbox_op(DecrementNlink) must revoke inode write cap"
+    );
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: ob_f.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .nlink,
+        0
+    );
+    assert!(cf_absent(ob_f.inode_id).await);
+
+    // 5. PurgeTrash on a trashed finite-quota regular file.
+    let pt_f = s0
+        .create(zulufs_common::CreateReq {
+            parent: q_dir,
+            name: "trash_purge.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 37_005,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: pt_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_dir,
+        name: "trash_purge.bin".into(),
+    })
+    .await
+    .unwrap();
+    let trash_entries = s0.list_trash().await.unwrap().items;
+    let trash_op_id = trash_entries
+        .iter()
+        .find(|e| e.inode_id == pt_f.inode_id)
+        .expect("trashed file must appear in list_trash")
+        .op_id;
+    fail_revoke.store(true, Ordering::Release);
+    assert!(
+        s0.purge_trash(PurgeTrashReq {
+            op_id: Some(trash_op_id),
+        })
+        .await
+        .is_err(),
+        "purge_trash must fail closed when StorageRevokeWriteCap fails"
+    );
+    assert!(cf_absent(pt_f.inode_id).await);
+    fail_revoke.store(false, Ordering::Release);
+    revoked_inos.lock().clear();
+    let purged = s0
+        .purge_trash(PurgeTrashReq {
+            op_id: Some(trash_op_id),
+        })
+        .await
+        .unwrap()
+        .purged;
+    assert_eq!(purged, 1);
+    assert!(
+        revoked_inos
+            .lock()
+            .iter()
+            .any(|(ino, g)| *ino == pt_f.inode_id && *g >= 1),
+        "purge_trash must revoke trashed inode write cap"
+    );
+    assert!(cf_absent(pt_f.inode_id).await);
 
     target_tcp.shutdown();
     srv.shutdown().await;
