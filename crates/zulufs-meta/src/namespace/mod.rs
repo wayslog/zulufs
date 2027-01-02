@@ -8215,7 +8215,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 .saturating_add(eff_ui.saturating_sub(i128::from(eff_avail_i)));
                         }
                     }
-                    Ok(Some(Ok((_, None)))) | Ok(Some(Err(_))) => {}
+                    Ok(Some(Ok((sh, None)))) => {
+                        join_set.abort_all();
+                        return Err(ZulufsError::Busy(format!(
+                            "get_dir_quota remote grant-holder reconciliation failed for {sh:?}; retry"
+                        )));
+                    }
+                    Ok(Some(Err(_))) => {
+                        join_set.abort_all();
+                        return Err(ZulufsError::Busy(
+                            "get_dir_quota remote grant-holder task failed; retry".into(),
+                        ));
+                    }
                     Ok(None) => break,
                     Err(_) => {
                         join_set.abort_all();
