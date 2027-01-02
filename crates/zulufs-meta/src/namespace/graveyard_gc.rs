@@ -1098,6 +1098,15 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                 chunk_id,
                 cutoff_truncate_seq,
             } => {
+                let chain_del_lock = ns.chunk_chain_delete_lock_for(chain_id, chunk_id);
+                let _chain_del_guard = chain_del_lock.lock().await;
+                if kv
+                    .get(cfs.state_cf, &super::encode_u64_key(b"Q/", task_id))
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
                 let attr_opt = ns
                     .fsm()
                     .load_inode(kv.as_ref(), cfs, chunk_id.inode_id)

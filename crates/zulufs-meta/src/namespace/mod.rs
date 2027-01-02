@@ -173,6 +173,11 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     redirect_candidate_lease_ms: std::sync::atomic::AtomicU64,
     /// Per-chunk rate-limit window bounding redirect candidate supersessions and storage revoke fan-out.
     redirect_supersede_windows: parking_lot::Mutex<HashMap<ChunkId, (Instant, u8)>>,
+    /// Per-`(ChainId, ChunkId)` async mutex serializing foreground and background GC
+    /// `DeleteChunkOnChain` execution against redirect candidate reuse.
+    #[allow(clippy::type_complexity)]
+    chunk_chain_delete_locks:
+        Mutex<HashMap<(zulufs_common::ChainId, ChunkId), Arc<tokio::sync::Mutex<()>>>>,
     /// Unexpired per-inode `(min_cap_gen, retention_until_ms)` revocations rehydrated onto fresh
     /// storage targets during `PlacementGetPeerAuthKey`.
     recent_inode_revocations: parking_lot::Mutex<HashMap<InodeId, (u64, u64)>>,
@@ -455,6 +460,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 DEFAULT_REDIRECT_CANDIDATE_LEASE_MS,
             ),
             redirect_supersede_windows: parking_lot::Mutex::new(HashMap::new()),
+            chunk_chain_delete_locks: Mutex::new(HashMap::new()),
             recent_inode_revocations: parking_lot::Mutex::new(HashMap::new()),
             revocation_cache_hydrated_key: parking_lot::Mutex::new(None),
             quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -5598,6 +5604,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 entry.1 = entry.1.saturating_add(1);
             }
         }
+        let new_chain_lock = self.chunk_chain_delete_lock_for(req.new_chain_id, req.chunk_id);
+        let new_chain_guard = new_chain_lock.try_lock().map_err(|_| {
+            ZulufsError::Busy(format!(
+                "candidate chain {:?} cleanup in progress for {:?}; retry or select another chain",
+                req.new_chain_id, req.chunk_id
+            ))
+        })?;
         let raw = self
             .propose_quota_aware(NamespaceCmd::AuthorizeChunkRedirect {
                 req: req.clone(),
@@ -5605,6 +5618,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 lease_ms,
             })
             .await?;
+        drop(new_chain_guard);
         type AuthorizeRedirectOutcome = (
             Option<u64>,
             u64,
@@ -5632,45 +5646,61 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await?;
         }
         if let Some((old_cand, cutoff, task_id)) = superseded {
-            let del_ok = match graveyard_gc::send_storage_delete(
-                &self.transport,
-                &ct,
-                old_cand,
-                req.chunk_id,
-                Some(cutoff),
-                &self.node_secret,
-            )
-            .await
+            let old_chain_lock = self.chunk_chain_delete_lock_for(old_cand, req.chunk_id);
+            let _old_chain_guard = old_chain_lock.lock().await;
+            let q_key = encode_u64_key(b"Q/", task_id);
+            if self
+                .kv
+                .get(self.cfs.state_cf, &q_key)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
             {
-                Ok(()) => true,
-                Err(ZulufsError::StaleChainEpoch { .. }) => {
-                    if let Ok(fresh) =
-                        fetch_chain_table(&self.placement, &self.transport, Some(old_cand), true)
-                            .await
-                    {
-                        graveyard_gc::send_storage_delete(
+                let del_ok = match graveyard_gc::send_storage_delete(
+                    &self.transport,
+                    &ct,
+                    old_cand,
+                    req.chunk_id,
+                    Some(cutoff),
+                    &self.node_secret,
+                )
+                .await
+                {
+                    Ok(()) => true,
+                    Err(ZulufsError::StaleChainEpoch { .. }) => {
+                        if let Ok(fresh) = fetch_chain_table(
+                            &self.placement,
                             &self.transport,
-                            &fresh,
-                            old_cand,
-                            req.chunk_id,
-                            Some(cutoff),
-                            &self.node_secret,
+                            Some(old_cand),
+                            true,
                         )
                         .await
-                        .is_ok()
-                    } else {
-                        false
+                        {
+                            graveyard_gc::send_storage_delete(
+                                &self.transport,
+                                &fresh,
+                                old_cand,
+                                req.chunk_id,
+                                Some(cutoff),
+                                &self.node_secret,
+                            )
+                            .await
+                            .is_ok()
+                        } else {
+                            false
+                        }
                     }
+                    Err(_) => false,
+                };
+                if del_ok {
+                    let _ = self
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff: None,
+                        })
+                        .await;
                 }
-                Err(_) => false,
-            };
-            if del_ok {
-                let _ = self
-                    .propose_internal(NamespaceCmd::CompleteDeferredTask {
-                        task_id,
-                        prune_cutoff: None,
-                    })
-                    .await;
             }
         }
         if aborted_expired {
@@ -7988,6 +8018,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .propose_internal(NamespaceCmd::UnfreezePartition(req))
             .await?;
         Ok(())
+    }
+
+    pub(crate) fn chunk_chain_delete_lock_for(
+        &self,
+        chain_id: zulufs_common::ChainId,
+        chunk_id: ChunkId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.chunk_chain_delete_locks.lock();
+        if map.len() > 4096 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            map.entry((chain_id, chunk_id))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     fn quota_coord_lock_for(&self, qroot: InodeId) -> Arc<tokio::sync::Mutex<()>> {
