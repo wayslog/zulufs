@@ -1294,8 +1294,14 @@ impl NamespaceFsm {
                 inode_id,
                 freeze_until_ms,
             } => {
-                let new_gen =
-                    m5_enterprise::bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                let new_gen = m5_enterprise::bump_inode_write_cap_gen(
+                    kv,
+                    cfs,
+                    batch,
+                    inode_id,
+                    ts_ms.max(freeze_until_ms),
+                )
+                .await?;
                 m5_enterprise::stage_inode_write_cap_freeze(cfs, batch, inode_id, freeze_until_ms);
                 zulufs_common::encode_compact(&new_gen)
             }

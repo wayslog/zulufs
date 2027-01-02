@@ -385,7 +385,7 @@ async fn apply_truncate_inner<K: KvEngine>(
         if attr.quota_root_ino.is_some() {
             require_and_clear_write_cap_freeze(kv, cfs, batch, attr.inode_id, ts_ms).await?;
         } else {
-            let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
+            let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id, ts_ms).await?;
         }
     }
     // Clear fence once quota succeeds on shrink OR expand (all reserved chunks are either trimmed
@@ -2909,7 +2909,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         .as_ref()
                         .is_none_or(|r| !r.historical_chains.contains(&prev.candidate_chain))
                 {
-                    cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                    cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id, ts_ms).await?;
                     bumped_cap_gen = Some(cap_gen);
                     let mut counters = fsm.load_counters(kv, cfs).await?;
                     let tid = counters.next_reclaim_task_id;
@@ -2988,7 +2988,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             req.chunk_id
                         )));
                     }
-                    cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                    cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id, ts_ms).await?;
                     bumped_cap_gen = Some(cap_gen);
                     let tid = if let Some(tid) = existing_task_id {
                         tid
@@ -3055,7 +3055,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 let chunk_id = ChunkId::new(inode_id, chunk_idx);
                 batch.delete(cfs.state_cf, &cr_k);
                 if let std::collections::btree_map::Entry::Vacant(e) = bumped_map.entry(inode_id) {
-                    let new_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                    let new_gen =
+                        bump_inode_write_cap_gen(kv, cfs, batch, inode_id, eff_now).await?;
                     e.insert(new_gen);
                 }
                 let stripe_key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);

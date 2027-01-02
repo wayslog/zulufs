@@ -5002,34 +5002,50 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> zulufs_common::Result<(u64, Vec<(InodeId, u64, u64)>)> {
         let epoch = self.current_shard_write_cap_epoch().await?;
         let now_ms = now_wall_ms();
-        let mut floors: Vec<(InodeId, u64, u64)> = {
+        let mut merged: std::collections::BTreeMap<InodeId, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        {
             let mut map = self.recent_inode_revocations.lock();
             map.retain(|_, (_, exp)| *exp > now_ms);
-            map.iter()
-                .map(|(&ino, &(cap_gen, exp))| (ino, cap_gen, exp))
-                .collect()
-        };
-        if floors.is_empty() {
-            // Post-failover fallback: rehydrate persisted `b"CG/"` inode cap generations so a
-            // newly joined storage target never accepts tokens revoked before leader failover.
-            let retention_until_ms = now_ms.saturating_add(180_000);
-            for (k, v) in self
-                .kv
-                .scan_prefix(self.cfs.state_cf, PREFIX_INODE_WRITE_CAP_GEN)
-                .await?
-                .into_iter()
-                .take(4096)
-            {
-                if k.len() == 11 && v.len() >= 8 {
-                    let ino =
-                        InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
-                    let cap_gen = u64::from_be_bytes(v[..8].try_into().expect("8"));
-                    if cap_gen > 0 {
-                        floors.push((ino, cap_gen, retention_until_ms));
-                    }
+            for (&ino, &(cap_gen, exp)) in map.iter() {
+                if cap_gen > 0 {
+                    merged.insert(ino, (cap_gen, exp));
                 }
             }
         }
+        // Always merge all unexpired durable `b"CG/"` revocation floors so post-failover revokes
+        // never suppress pre-failover floors and large clusters never truncate active revocations.
+        let legacy_retention_until_ms =
+            now_ms.saturating_add(m5_enterprise::INODE_WRITE_CAP_REVOKE_RETENTION_MS);
+        for (k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_INODE_WRITE_CAP_GEN)
+            .await?
+        {
+            if k.len() == 11
+                && let Some((cap_gen, exp_opt)) =
+                    m5_enterprise::decode_inode_write_cap_gen_record(&v)
+                && cap_gen > 0
+            {
+                let exp_ms = match exp_opt {
+                    Some(exp) if exp <= now_ms => continue,
+                    Some(exp) => exp,
+                    None => legacy_retention_until_ms,
+                };
+                let ino = InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
+                merged
+                    .entry(ino)
+                    .and_modify(|(cur_gen, cur_exp)| {
+                        *cur_gen = (*cur_gen).max(cap_gen);
+                        *cur_exp = (*cur_exp).max(exp_ms);
+                    })
+                    .or_insert((cap_gen, exp_ms));
+            }
+        }
+        let floors = merged
+            .into_iter()
+            .map(|(ino, (cap_gen, exp_ms))| (ino, cap_gen, exp_ms))
+            .collect();
         Ok((epoch, floors))
     }
 

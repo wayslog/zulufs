@@ -39067,3 +39067,152 @@ async fn cycle42_get_dir_quota_reconciles_more_than_32_remote_grant_holders() {
     mock_tcp.shutdown();
     srv.shutdown().await;
 }
+
+/// Cycle 43 regression test (`PRRT_kwDOWc4Yj87LTn68`):
+/// `linearizable_write_cap_revocation_snapshot` must unconditionally merge all unexpired durable
+/// `b"CG/"` revocation floors (decoded in LE byte order) with in-memory `recent_inode_revocations`
+/// so a post-failover revoke on an unrelated inode never suppresses pre-failover floors, while
+/// expired `b"CG/"` rows are filtered out.
+#[tokio::test]
+async fn cycle43_revocation_snapshot_merges_durable_cg_floors_after_post_failover_revoke() {
+    use zulufs_common::SetDirQuotaReq;
+    use zulufs_meta::namespace::types::{PREFIX_INODE_WRITE_CAP_GEN, encode_ino_key3};
+
+    let kv = Arc::new(MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(0)],
+            host_placement: true,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 100,
+                split_threshold: 65_536,
+                trash_retention_ms: 60_000,
+            },
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 40,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::clone(&kv),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv.placement().is_leader() && srv.namespace_shard(HomeShardId(0)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+
+    // Seed durable pre-failover `b"CG/"` rows (one unexpired, one expired).
+    let now_ms = zulufs_common::current_wall_ms();
+    let ino_pre = InodeId::from_raw(43_001);
+    let ino_expired = InodeId::from_raw(43_002);
+    let mut val_pre = [0u8; 16];
+    val_pre[..8].copy_from_slice(&7u64.to_le_bytes());
+    val_pre[8..16].copy_from_slice(&(now_ms + 120_000).to_le_bytes());
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_ino_key3(PREFIX_INODE_WRITE_CAP_GEN, ino_pre),
+            &val_pre,
+        )
+        .await
+        .unwrap();
+    let mut val_exp = [0u8; 16];
+    val_exp[..8].copy_from_slice(&9u64.to_le_bytes());
+    val_exp[8..16].copy_from_slice(&(now_ms.saturating_sub(1_000)).to_le_bytes());
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_ino_key3(PREFIX_INODE_WRITE_CAP_GEN, ino_expired),
+            &val_exp,
+        )
+        .await
+        .unwrap();
+
+    // Perform an unrelated post-failover revoke so `recent_inode_revocations` is non-empty.
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c43_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 1_000_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let post_f = s0
+        .create(CreateReq {
+            parent: qdir,
+            name: "post.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 0,
+            handle_id: 0,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let _ = s0
+        .reserve_chunks_v2(zulufs_common::ReserveChunksV2Req {
+            inode_id: post_f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    s0.truncate(zulufs_common::TruncateReq {
+        inode_id: post_f.inode_id,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+
+    let (_epoch, floors) = s0
+        .linearizable_write_cap_revocation_snapshot()
+        .await
+        .unwrap();
+    assert!(
+        floors
+            .iter()
+            .any(|&(ino, cap_gen, exp)| ino == ino_pre && cap_gen == 7 && exp > now_ms),
+        "pre-failover durable CG/ floor must be merged with exact LE cap_gen even when recent_inode_revocations is non-empty: {floors:?}"
+    );
+    assert!(
+        floors
+            .iter()
+            .any(|&(ino, cap_gen, exp)| ino == post_f.inode_id && cap_gen >= 1 && exp > now_ms),
+        "post-failover revoked inode must also be present in revocation snapshot: {floors:?}"
+    );
+    assert!(
+        !floors.iter().any(|&(ino, _, _)| ino == ino_expired),
+        "expired durable CG/ row must be excluded from revocation snapshot: {floors:?}"
+    );
+
+    srv.shutdown().await;
+}

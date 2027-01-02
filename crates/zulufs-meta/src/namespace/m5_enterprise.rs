@@ -552,6 +552,26 @@ pub(crate) fn stage_inode_quota_reserved_bytes<B: KvWriteBatch>(
 }
 
 /// Loads the per-inode monotonic `WriteCapToken` generation (`b"CG/{ino}"`, `u64 LE`).
+/// Retention window for persisted per-inode write-cap revocation floors (3 minutes, covering
+/// the 15s finite token lifetime plus clock skew and leader-failover rehydration).
+pub(crate) const INODE_WRITE_CAP_REVOKE_RETENTION_MS: u64 = 180_000;
+
+/// Decodes a persisted `b"CG/{ino}"` value into `(cap_gen, active_until_ms_opt)`.
+/// Accepts both legacy 8-byte (`cap_gen` LE) and 16-byte (`cap_gen` LE + `active_until_ms` LE) formats.
+#[inline]
+pub(crate) fn decode_inode_write_cap_gen_record(raw: &[u8]) -> Option<(u64, Option<u64>)> {
+    if raw.len() == 8 {
+        let cap_gen = u64::from_le_bytes(raw[..8].try_into().ok()?);
+        Some((cap_gen, None))
+    } else if raw.len() == 16 {
+        let cap_gen = u64::from_le_bytes(raw[..8].try_into().ok()?);
+        let active_until_ms = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        Some((cap_gen, Some(active_until_ms)))
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn load_inode_write_cap_gen<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
@@ -564,45 +584,51 @@ pub(crate) async fn load_inode_write_cap_gen<K: KvEngine>(
         )
         .await?
     {
-        Some(raw) if raw.len() == 8 => {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(&raw);
-            Ok(u64::from_le_bytes(buf))
-        }
-        Some(raw) => Err(ZulufsError::Codec(format!(
-            "corrupt b\"CG/\" write-cap generation length {} for {ino:?}",
-            raw.len()
-        ))),
+        Some(raw) => match decode_inode_write_cap_gen_record(&raw) {
+            Some((cap_gen, _)) => Ok(cap_gen),
+            None => Err(ZulufsError::Codec(format!(
+                "corrupt b\"CG/\" write-cap generation length {} for {ino:?}",
+                raw.len()
+            ))),
+        },
         None => Ok(0),
     }
 }
 
-/// Persists a per-inode `WriteCapToken` generation (`b"CG/{ino}"`, `u64 LE`).
+/// Persists a per-inode `WriteCapToken` generation and its active revocation expiry
+/// (`b"CG/{ino}"`, `cap_gen: u64 LE` + `active_until_ms: u64 LE`).
 #[inline]
 pub(crate) fn stage_inode_write_cap_gen<B: KvWriteBatch>(
     cfs: GroupCfHandles,
     batch: &mut B,
     ino: InodeId,
     cap_gen: u64,
+    active_until_ms: u64,
 ) {
+    let mut val = [0u8; 16];
+    val[..8].copy_from_slice(&cap_gen.to_le_bytes());
+    val[8..16].copy_from_slice(&active_until_ms.to_le_bytes());
     batch.put(
         cfs.state_cf,
         &encode_ino_key3(PREFIX_INODE_WRITE_CAP_GEN, ino),
-        &cap_gen.to_le_bytes(),
+        &val,
     );
 }
 
-/// Increments and stages `b"CG/{ino}"`, returning the new monotonic generation.
+/// Increments and stages `b"CG/{ino}"` with deterministic active revocation expiry, returning the
+/// new monotonic generation.
 pub(crate) async fn bump_inode_write_cap_gen<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     ino: InodeId,
+    now_ms: u64,
 ) -> Result<u64> {
     let next = load_inode_write_cap_gen(kv, cfs, ino)
         .await?
         .saturating_add(1);
-    stage_inode_write_cap_gen(cfs, batch, ino, next);
+    let active_until_ms = now_ms.saturating_add(INODE_WRITE_CAP_REVOKE_RETENTION_MS);
+    stage_inode_write_cap_gen(cfs, batch, ino, next, active_until_ms);
     Ok(next)
 }
 
