@@ -8368,10 +8368,11 @@ async fn cycle37_pre_refund_write_cap_revocation_on_rename_overwrite_seal_trunca
         .create(qdir, "ren_src.bin", 0o644, None)
         .await
         .unwrap();
-    let (_fh_dst, dst_attr) = client
+    let (fh_dst, dst_attr) = client
         .create(qdir, "ren_dst.bin", 0o644, None)
         .await
         .unwrap();
+    client.close(&fh_dst).await.unwrap();
     let dst_cap = s0
         .reserve_chunks_v2(ReserveChunksV2Req {
             inode_id: dst_attr.inode_id,
@@ -8445,7 +8446,8 @@ async fn cycle37_pre_refund_write_cap_revocation_on_rename_overwrite_seal_trunca
     );
 
     // 4. PurgeTrash revokes a trashed file's unexpired WriteCapToken.
-    let (_fh_pt, pt_attr) = client.create(qdir, "trash.bin", 0o644, None).await.unwrap();
+    let (fh_pt, pt_attr) = client.create(qdir, "trash.bin", 0o644, None).await.unwrap();
+    client.close(&fh_pt).await.unwrap();
     let pt_cap = s0
         .reserve_chunks_v2(ReserveChunksV2Req {
             inode_id: pt_attr.inode_id,
@@ -8481,5 +8483,148 @@ async fn cycle37_pre_refund_write_cap_revocation_on_rename_overwrite_seal_trunca
 
     tcp.shutdown();
     client.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Cycle 39 security regression (`PRRT_kwDOWc4Yj87LSs1T`):
+/// Verifies that with `trash_retention_ms == 0` and a finite directory quota, unlinking an open
+/// file (writer or reader) keeps BOTH its bytes and its inode charged to `DirQuota` as an
+/// `OrphanInode` until the final handle closes or the session expires, blocking the
+/// create→write→unlink unbounded storage-pinning bypass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle39_open_orphan_keeps_quota_charged_until_final_close_or_expiry() {
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(400, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
+        .await
+        .unwrap();
+
+    let qdir = client
+        .mkdir(InodeId::ROOT, "c39_orphan_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 96 * 1024,
+        max_inodes: 4,
+    })
+    .await
+    .unwrap();
+
+    // 1. Writer keeps handle open across unlink: quota stays charged, 2nd 64 KiB write hits EDQUOT.
+    let (fh1, _a1) = client
+        .create(qdir, "orphan1.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh1, 0, &vec![0xAB; 64 * 1024])
+        .await
+        .unwrap();
+    client.fsync(&fh1).await.unwrap();
+    client.unlink(qdir, "orphan1.bin").await.unwrap();
+
+    let q_after_unlink = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert!(
+        q_after_unlink.used_bytes >= 64 * 1024,
+        "open orphan bytes must remain charged after unlink, got {}",
+        q_after_unlink.used_bytes
+    );
+    assert_eq!(
+        q_after_unlink.used_inodes, 1,
+        "open orphan inode must remain charged after unlink"
+    );
+
+    let (fh2, _a2) = client
+        .create(qdir, "orphan2.bin", 0o644, None)
+        .await
+        .unwrap();
+    let err = client
+        .pwrite(&fh2, 0, &vec![0xCD; 65 * 1024])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "must not bypass finite quota via open unlinked orphans"
+    );
+    client.close(&fh2).await.unwrap();
+    client.unlink(qdir, "orphan2.bin").await.unwrap();
+
+    // Closing final writer handle refunds orphan bytes + inode.
+    client.close(&fh1).await.unwrap();
+    let q_after_close = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_after_close.used_bytes, 0);
+    assert_eq!(q_after_close.used_inodes, 0);
+
+    // 2. Reader-only open handle on unlinked file keeps quota charged until final reader closes.
+    let (fh_w, a_r) = client
+        .create(qdir, "reader_orphan.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_w, 0, &vec![0xEF; 64 * 1024])
+        .await
+        .unwrap();
+    client.fsync(&fh_w).await.unwrap();
+    client.close(&fh_w).await.unwrap();
+    let (fh_r, _) = client.open(a_r.inode_id, false, false, None).await.unwrap();
+    client.unlink(qdir, "reader_orphan.bin").await.unwrap();
+
+    let q_reader_orphan = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_reader_orphan.used_bytes, 64 * 1024);
+    assert_eq!(q_reader_orphan.used_inodes, 1);
+
+    client.close(&fh_r).await.unwrap();
+    let q_after_reader_close = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_after_reader_close.used_bytes, 0);
+    assert_eq!(q_after_reader_close.used_inodes, 0);
+
+    // 3. Session expiry refunds open-orphan bytes + inode when client crashes without closing.
+    let (fh_exp, _a_exp) = client
+        .create(qdir, "exp_orphan.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_exp, 0, &vec![0x99; 64 * 1024])
+        .await
+        .unwrap();
+    client.fsync(&fh_exp).await.unwrap();
+    client.unlink(qdir, "exp_orphan.bin").await.unwrap();
+    client.shutdown();
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let swept = s0.sweep_expired_sessions_once().await.unwrap();
+    assert!(swept >= 1, "expired session must be swept");
+    let q_after_exp = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_after_exp.used_bytes, 0);
+    assert_eq!(q_after_exp.used_inodes, 0);
+
     cluster.shutdown().await;
 }

@@ -2599,33 +2599,37 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
                 if attr.nlink == 0 {
-                    if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
-                        crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                    let is_orphan = retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+                    if is_orphan {
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    } else {
+                        if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+                            crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                                kv,
+                                cfs,
+                                batch,
+                                attr.inode_id,
+                                ts_ms,
+                            )
+                            .await?;
+                        }
+                        let qroot = attr.quota_root_ino.take();
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                        let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
+                        let mut counters = fsm.load_counters(kv, cfs).await?;
+                        check_and_charge_quota(
+                            fsm,
                             kv,
                             cfs,
                             batch,
-                            attr.inode_id,
-                            ts_ms,
+                            &mut counters,
+                            qroot,
+                            retired_bytes,
+                            -1,
                         )
                         .await?;
+                        fsm.stage_counters(cfs, batch, &counters)?;
                     }
-                    let qroot = attr.quota_root_ino.take();
-                    fsm.stage_inode(cfs, batch, &attr)?;
-                    retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
-                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
-                    let mut counters = fsm.load_counters(kv, cfs).await?;
-                    check_and_charge_quota(
-                        fsm,
-                        kv,
-                        cfs,
-                        batch,
-                        &mut counters,
-                        qroot,
-                        retired_bytes,
-                        -1,
-                    )
-                    .await?;
-                    fsm.stage_counters(cfs, batch, &counters)?;
                 } else {
                     fsm.stage_inode(cfs, batch, &attr)?;
                 }
@@ -2659,35 +2663,41 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                         attr.nlink = attr.nlink.saturating_sub(1);
                         attr.ctime_ns = now_ns;
                         if attr.nlink == 0 {
-                            if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some()
-                            {
-                                crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                            let is_orphan =
+                                retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+                            if is_orphan {
+                                fsm.stage_inode(cfs, batch, &attr)?;
+                            } else {
+                                if attr.file_type == FileType::Regular
+                                    && attr.quota_root_ino.is_some()
+                                {
+                                    crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                                        kv,
+                                        cfs,
+                                        batch,
+                                        attr.inode_id,
+                                        ts_ms,
+                                    )
+                                    .await?;
+                                }
+                                let qroot = attr.quota_root_ino.take();
+                                fsm.stage_inode(cfs, batch, &attr)?;
+                                let retired_bytes =
+                                    retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
+                                let mut counters = fsm.load_counters(kv, cfs).await?;
+                                check_and_charge_quota(
+                                    fsm,
                                     kv,
                                     cfs,
                                     batch,
-                                    attr.inode_id,
-                                    ts_ms,
+                                    &mut counters,
+                                    qroot,
+                                    retired_bytes,
+                                    -1,
                                 )
                                 .await?;
+                                fsm.stage_counters(cfs, batch, &counters)?;
                             }
-                            let qroot = attr.quota_root_ino.take();
-                            fsm.stage_inode(cfs, batch, &attr)?;
-                            retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
-                            let retired_bytes =
-                                retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
-                            let mut counters = fsm.load_counters(kv, cfs).await?;
-                            check_and_charge_quota(
-                                fsm,
-                                kv,
-                                cfs,
-                                batch,
-                                &mut counters,
-                                qroot,
-                                retired_bytes,
-                                -1,
-                            )
-                            .await?;
-                            fsm.stage_counters(cfs, batch, &counters)?;
                         } else {
                             fsm.stage_inode(cfs, batch, &attr)?;
                         }
@@ -3784,32 +3794,36 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
                 if prev_nlink > 0 && attr.nlink == 0 {
-                    if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
-                        crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                    let is_orphan = retire_unlinked_inode(fsm, kv, cfs, batch, attr).await?;
+                    if is_orphan {
+                        fsm.stage_inode(cfs, batch, attr)?;
+                    } else {
+                        if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+                            crate::namespace::fsm_leases::require_and_clear_write_cap_freeze(
+                                kv,
+                                cfs,
+                                batch,
+                                attr.inode_id,
+                                ts_ms,
+                            )
+                            .await?;
+                        }
+                        let qroot = attr.quota_root_ino.take();
+                        fsm.stage_inode(cfs, batch, attr)?;
+                        let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, attr).await?;
+                        check_and_charge_quota_cached(
+                            fsm,
                             kv,
                             cfs,
                             batch,
-                            attr.inode_id,
-                            ts_ms,
+                            &mut counters,
+                            &mut quota_cache,
+                            qroot,
+                            retired_bytes,
+                            -1,
                         )
                         .await?;
                     }
-                    let qroot = attr.quota_root_ino.take();
-                    fsm.stage_inode(cfs, batch, attr)?;
-                    retire_unlinked_inode(fsm, kv, cfs, batch, attr).await?;
-                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, attr).await?;
-                    check_and_charge_quota_cached(
-                        fsm,
-                        kv,
-                        cfs,
-                        batch,
-                        &mut counters,
-                        &mut quota_cache,
-                        qroot,
-                        retired_bytes,
-                        -1,
-                    )
-                    .await?;
                 } else {
                     fsm.stage_inode(cfs, batch, attr)?;
                 }

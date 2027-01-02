@@ -2335,12 +2335,22 @@ async fn three_shard_extra_recall_ledger_unconfirmed_fence_sync_unlink_and_mixed
     .unwrap();
     let upper_born_s0 = find_name_for_half("born_s0_up", true, 0);
     let lower_born_s0 = find_name_for_half("born_s0_low", false, 0);
-    routed_create(&srv_notrash, tight_dir, &upper_born_s0, 970, 1)
+    let upper_attr = routed_create(&srv_notrash, tight_dir, &upper_born_s0, 970, 1)
         .await
         .unwrap();
     routed_create(&srv_notrash, tight_dir, &lower_born_s0, 970, 2)
         .await
         .unwrap();
+    ns0.close_file(CloseFileReq {
+        inode_id: upper_attr.inode_id,
+        session_id: 970,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     // Split `tight_dir` so `upper_born_s0` (born on Shard 0!) now has its dentry on Shard 1.
     ns0.split_dir_subrange(SplitDirSubrangeReq {
         dir_ino: tight_dir,
@@ -2796,11 +2806,31 @@ async fn adversarial_restore_toctou_dropped_recall_recovery_birth_quota_and_3hop
             break cand;
         }
     };
+    qs1.close_file(CloseFileReq {
+        inode_id: born_s1_file.inode_id,
+        session_id: 1003,
+        handle_id: 20,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     routed_unlink(&srv_q, pre_dir, &q4_file_name).await.unwrap();
     let hop_attr = routed_create(&srv_q, pre_dir, &s1_hi_name, 1003, 21)
         .await
         .unwrap();
     assert_eq!(hop_attr.inode_id.home_shard(), HomeShardId(1));
+    qs1.close_file(CloseFileReq {
+        inode_id: hop_attr.inode_id,
+        session_id: 1003,
+        handle_id: 21,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     qs1.split_dir_subrange(SplitDirSubrangeReq {
         dir_ino: pre_dir,
         dest_shard: HomeShardId(2),
@@ -3136,7 +3166,20 @@ async fn adversarial_late_joining_dedicated_shard_node_set_discovery_and_post_fa
                 })
                 .await
             {
-                Ok(_) => break,
+                Ok(resp) => {
+                    target_ns
+                        .close_file(CloseFileReq {
+                            inode_id: resp.attr.inode_id,
+                            session_id: 1102,
+                            handle_id: u64::from(i) + 100,
+                            write: true,
+                            final_size: None,
+                            observed_truncate_seq: 0,
+                        })
+                        .await
+                        .unwrap();
+                    break;
+                }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. }) if att < 39 => continue,
                 Err(e) => panic!("unexpected create error on {name}: {e:?}"),
             }
@@ -30876,8 +30919,28 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
             .quota
             .unwrap()
             .used_bytes,
+        chunk_b,
+        "unlinking open file must keep size + qr charged until final close"
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: shrink_f.inode_id,
+        session_id: 1606,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q6 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
         0,
-        "unlinking file to nlink==0 must release size + qr"
+        "closing final handle of unlinked orphan must release size + qr"
     );
 
     // 7. validate_name rejects >255-byte name and NUL-containing name.
@@ -32215,6 +32278,35 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
         t0.quota_bytes, chunk_b,
         "local trash summary must include KB/ reserved bytes"
     );
+    assert_eq!(
+        s0.create(CreateReq {
+            parent: q_home,
+            name: "replacement_home.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1900,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "open trashed file must keep KB/ charged until final close"
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f0.inode_id,
+        session_id: 1900,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     let f1 = s0
         .create(CreateReq {
             parent: q_home,
@@ -32229,7 +32321,7 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
             alloc_view_id: 1,
         })
         .await
-        .expect("Create must FIFO-evict zero-length open trash file holding KB/ reservation")
+        .expect("Create must succeed after open trashed file closes and releases KB/")
         .attr;
     assert_eq!(f1.inode_id.home_shard(), HomeShardId(0));
     assert_eq!(
@@ -32328,6 +32420,35 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
         "remote unlink must query NsGetInodeQuotaUsage and record KB/ reserved bytes"
     );
     assert!(t_s0.verified_nlink.is_none());
+    assert_eq!(
+        s0.create(CreateReq {
+            parent: q_rem,
+            name: find_name_for_half("c19_s0_rep", false, 1),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1901,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "open remote-trashed file must keep KB/ charged until final close"
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f_s0.inode_id,
+        session_id: 1901,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     let _f_s0_rep = s0
         .create(CreateReq {
             parent: q_rem,
@@ -32342,9 +32463,7 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
             alloc_view_id: 1,
         })
         .await
-        .expect(
-            "Shard 0 Create must evict f_s0 from Shard 1 trash via local fetch_quota_inode_meta",
-        );
+        .expect("Shard 0 Create must succeed once f_s0 closes and releases KB/");
 
     // --- 3. Fallback remote NsGetInodeQuotaUsage (Shard 1 inode -> Shard 0 trash w/ 0 B record) ---
     let q_rem2 = s0
@@ -32411,6 +32530,16 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
         .find(|r| r.inode_id == f_s1.inode_id)
         .expect("f_s1 must be in Shard 0 trash");
     assert_eq!(rec_s1.quota_bytes, chunk_b);
+    s1.close_file(CloseFileReq {
+        inode_id: f_s1.inode_id,
+        session_id: 1902,
+        handle_id: 1,
+        write: true,
+        final_size: Some(chunk_b),
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     // Simulate a legacy zero-byte TrashRecord so eviction MUST exercise remote fetch_quota_inode_meta!
     let t_key = encode_u64_key(b"H/", rec_s1.op_id);
     let mut legacy_rec: TrashRecord = zulufs_common::decode_compact(
@@ -38366,6 +38495,16 @@ async fn cycle37_pre_refund_revocation_fail_closed_across_rename_overwrite_trunc
         })
         .await
         .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: dst_f.inode_id,
+        session_id: 37_001,
+        handle_id: 2,
+        write: true,
+        final_size: Some(4096),
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     fail_revoke.store(true, Ordering::Release);
     assert!(
         s0.rename(RenameReq {
@@ -38568,6 +38707,16 @@ async fn cycle37_pre_refund_revocation_fail_closed_across_rename_overwrite_trunc
         })
         .await
         .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: ob_f.inode_id,
+        session_id: 37_004,
+        handle_id: 1,
+        write: true,
+        final_size: Some(4096),
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     let dec_req = ApplyOutboxOpReq {
         item: CrossShardOutboxItem {
             op_id: 37_900_001,
@@ -38643,6 +38792,16 @@ async fn cycle37_pre_refund_revocation_fail_closed_across_rename_overwrite_trunc
         })
         .await
         .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: pt_f.inode_id,
+        session_id: 37_005,
+        handle_id: 1,
+        write: true,
+        final_size: Some(4096),
+        observed_truncate_seq: 0,
+    })
+    .await
+    .unwrap();
     s0.unlink(UnlinkReq {
         parent: q_dir,
         name: "trash_purge.bin".into(),

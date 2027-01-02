@@ -2682,23 +2682,27 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
             ov_attr.nlink = ov_attr.nlink.saturating_sub(1);
             ov_attr.ctime_ns = now_ns;
             if ov_attr.nlink == 0 {
-                let qroot = ov_attr.quota_root_ino.take();
-                fsm.stage_inode(cfs, batch, &ov_attr)?;
-                retire_unlinked_inode(fsm, kv, cfs, batch, &ov_attr).await?;
-                let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &ov_attr).await?;
-                let mut counters = fsm.load_counters(kv, cfs).await?;
-                check_and_charge_quota(
-                    fsm,
-                    kv,
-                    cfs,
-                    batch,
-                    &mut counters,
-                    qroot,
-                    retired_bytes,
-                    -1,
-                )
-                .await?;
-                fsm.stage_counters(cfs, batch, &counters)?;
+                let is_orphan = retire_unlinked_inode(fsm, kv, cfs, batch, &ov_attr).await?;
+                if is_orphan {
+                    fsm.stage_inode(cfs, batch, &ov_attr)?;
+                } else {
+                    let qroot = ov_attr.quota_root_ino.take();
+                    fsm.stage_inode(cfs, batch, &ov_attr)?;
+                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &ov_attr).await?;
+                    let mut counters = fsm.load_counters(kv, cfs).await?;
+                    check_and_charge_quota(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        qroot,
+                        retired_bytes,
+                        -1,
+                    )
+                    .await?;
+                    fsm.stage_counters(cfs, batch, &counters)?;
+                }
             } else {
                 fsm.stage_inode(cfs, batch, &ov_attr)?;
             }

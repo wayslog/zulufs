@@ -100,13 +100,17 @@ fn stage_tail_chunk_reclaims<K: KvEngine>(
 
 /// Moves an `nlink == 0` inode into either `OrphanInode` (if ANY reader OR writer handle is open)
 /// or `GraveyardInode` (if `0` handles remain).
+///
+/// Returns `Ok(true)` if the inode remains alive as an open `OrphanInode` (quota stays charged
+/// until the last handle closes or expires) and `Ok(false)` if it transitioned directly to
+/// `GraveyardInode`.
 pub(crate) async fn retire_unlinked_inode<K: KvEngine>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     attr: &InodeAttr,
-) -> Result<()> {
+) -> Result<bool> {
     let open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
     if open_st.has_any_open() {
         let orphan = OrphanInodeRecord {
@@ -114,10 +118,11 @@ pub(crate) async fn retire_unlinked_inode<K: KvEngine>(
         };
         let raw = zulufs_common::encode_compact(&orphan)?;
         batch.put(cfs.state_cf, &encode_ino_key(b"R/", attr.inode_id), &raw);
+        Ok(true)
     } else {
         enqueue_graveyard(cfs, batch, attr)?;
+        Ok(false)
     }
-    Ok(())
 }
 
 fn enqueue_graveyard<B: KvWriteBatch>(
@@ -526,27 +531,21 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     attr.nlink = attr.nlink.saturating_sub(1);
     attr.ctime_ns = now_ns;
     if attr.nlink == 0 {
-        if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
-            match load_inode_write_cap_freeze(kv, cfs, attr.inode_id).await? {
-                Some(exp_ms) if ts_ms < exp_ms => {
-                    clear_inode_write_cap_freeze(cfs, batch, attr.inode_id);
-                }
-                _ => {
-                    return Err(ZulufsError::StaleHandle(format!(
-                        "WRITE_CAP_REVOKE_REQUIRED:{}",
-                        attr.inode_id.as_raw()
-                    )));
-                }
+        let is_orphan = retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+        if is_orphan {
+            fsm.stage_inode(cfs, batch, &attr)?;
+        } else {
+            if attr.file_type == FileType::Regular && attr.quota_root_ino.is_some() {
+                require_and_clear_write_cap_freeze(kv, cfs, batch, attr.inode_id, ts_ms).await?;
             }
+            let qroot = attr.quota_root_ino.take();
+            fsm.stage_inode(cfs, batch, &attr)?;
+            let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, retired_bytes, -1)
+                .await?;
+            fsm.stage_counters(cfs, batch, &counters)?;
         }
-        let qroot = attr.quota_root_ino.take();
-        fsm.stage_inode(cfs, batch, &attr)?;
-        retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
-        let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
-        let mut counters = fsm.load_counters(kv, cfs).await?;
-        check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, retired_bytes, -1)
-            .await?;
-        fsm.stage_counters(cfs, batch, &counters)?;
     } else {
         fsm.stage_inode(cfs, batch, &attr)?;
     }
@@ -880,33 +879,39 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 dst_attr.nlink = dst_attr.nlink.saturating_sub(1);
                 dst_attr.ctime_ns = now_ns;
                 if dst_attr.nlink == 0 {
-                    if dst_attr.file_type == FileType::Regular && dst_attr.quota_root_ino.is_some()
-                    {
-                        require_and_clear_write_cap_freeze(
+                    let is_orphan = retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
+                    if is_orphan {
+                        fsm.stage_inode(cfs, batch, &dst_attr)?;
+                    } else {
+                        if dst_attr.file_type == FileType::Regular
+                            && dst_attr.quota_root_ino.is_some()
+                        {
+                            require_and_clear_write_cap_freeze(
+                                kv,
+                                cfs,
+                                batch,
+                                dst_attr.inode_id,
+                                ts_ms,
+                            )
+                            .await?;
+                        }
+                        let qroot = dst_attr.quota_root_ino.take();
+                        fsm.stage_inode(cfs, batch, &dst_attr)?;
+                        let retired_bytes =
+                            retire_inode_quota_bytes(kv, cfs, batch, &dst_attr).await?;
+                        check_and_charge_quota_cached(
+                            fsm,
                             kv,
                             cfs,
                             batch,
-                            dst_attr.inode_id,
-                            ts_ms,
+                            counters,
+                            quota_cache,
+                            qroot,
+                            retired_bytes,
+                            -1,
                         )
                         .await?;
                     }
-                    let qroot = dst_attr.quota_root_ino.take();
-                    fsm.stage_inode(cfs, batch, &dst_attr)?;
-                    retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
-                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &dst_attr).await?;
-                    check_and_charge_quota_cached(
-                        fsm,
-                        kv,
-                        cfs,
-                        batch,
-                        counters,
-                        quota_cache,
-                        qroot,
-                        retired_bytes,
-                        -1,
-                    )
-                    .await?;
                 } else {
                     fsm.stage_inode(cfs, batch, &dst_attr)?;
                 }
@@ -1656,21 +1661,46 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     changed = true;
                 }
                 if attr.nlink == 0 && !open_st.has_any_open() {
-                    if cur_qr > 0 || req.write {
-                        match load_inode_write_cap_freeze(kv, cfs, req.inode_id).await? {
-                            Some(exp_ms) if ts_ms < exp_ms => {
-                                clear_inode_write_cap_freeze(cfs, batch, req.inode_id);
-                            }
-                            _ => {
-                                return Err(ZulufsError::StaleHandle(format!(
-                                    "WRITE_CAP_REVOKE_REQUIRED:{}",
-                                    req.inode_id.as_raw()
-                                )));
-                            }
-                        }
+                    let qroot = attr.quota_root_ino.take();
+                    if qroot.is_some() {
+                        changed = true;
+                    }
+                    if cur_qr > 0
+                        || req.write
+                        || (attr.file_type == FileType::Regular && qroot.is_some())
+                    {
+                        require_and_clear_write_cap_freeze(kv, cfs, batch, req.inode_id, ts_ms)
+                            .await?;
                     }
                     if cur_qr > 0 {
                         stage_inode_quota_reserved_bytes(cfs, batch, req.inode_id, 0);
+                    }
+                    if qroot.is_some() {
+                        let retired_bytes = if attr.file_type == FileType::Regular {
+                            -(attr
+                                .size
+                                .saturating_add(cur_qr)
+                                .min(MAX_QUOTA_FILE_SIZE_BYTES)
+                                as i64)
+                        } else {
+                            0
+                        };
+                        let counters = match counters_opt.as_mut() {
+                            Some(c) => c,
+                            None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                        };
+                        check_and_charge_quota_cached(
+                            fsm,
+                            kv,
+                            cfs,
+                            batch,
+                            counters,
+                            &mut quota_cache,
+                            qroot,
+                            retired_bytes,
+                            -1,
+                        )
+                        .await?;
                     }
                     if open_st.crashed_writer_pending_trim {
                         open_st.crashed_writer_pending_trim = false;
@@ -2577,11 +2607,31 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
                 if let Some(mut attr) = fsm.load_inode(kv, cfs, *ino).await? {
                     if attr.nlink == 0 && !open_st.has_any_open() {
+                        let qroot = attr.quota_root_ino.take();
                         let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
-                        if had_writer || cur_qr > 0 {
+                        if had_writer
+                            || cur_qr > 0
+                            || (attr.file_type == FileType::Regular && qroot.is_some())
+                        {
                             require_and_clear_write_cap_freeze(kv, cfs, batch, *ino, ts_ms).await?;
                         }
-                        stage_inode_quota_reserved_bytes(cfs, batch, *ino, 0);
+                        let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
+                        if qroot.is_some() {
+                            check_and_charge_quota_cached(
+                                fsm,
+                                kv,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                &mut quota_cache,
+                                qroot,
+                                retired_bytes,
+                                -1,
+                            )
+                            .await?;
+                            counters_dirty = true;
+                            fsm.stage_inode(cfs, batch, &attr)?;
+                        }
                         // Unlinked OrphanInode whose final handle just expired: pass the untrimmed
                         // `attr` straight to `GraveyardInode` so all allocated chunks and
                         // `historical_chains` tombstones are reclaimed in one unified pass!
